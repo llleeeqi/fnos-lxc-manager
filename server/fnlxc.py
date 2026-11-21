@@ -5,6 +5,7 @@ FnLxc — LXC 容器管理后端（完整版 v2）
 监听 fnOS 网关代理的 Unix Socket，提供 REST API
 """
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import datetime
 import glob
 import json
@@ -16,12 +17,14 @@ import re
 import shlex
 import shutil
 import signal
+import stat
 import struct
 import subprocess
 import termios
 import time
 import fcntl
 import threading
+from urllib.parse import urlsplit
 
 try:
     from aiohttp import web
@@ -35,7 +38,7 @@ else:
     HAS_AIOHTTP = True
 
 # ── 日志配置（支持轮转，防止无限膨胀）────────────────────
-LOG_FILE = "/var/log/apps/fnlxc.log"
+LOG_FILE = os.path.join(os.environ.get("TRIM_PKGVAR") or "/var/log/apps", "lxcmanager-backend.log")
 LOG_MAX_BYTES = 10 * 1024 * 1024   # 单文件最大 10MB
 LOG_BACKUP_COUNT = 5               # 保留 5 个轮转备份
 
@@ -68,7 +71,7 @@ if "HOME" not in os.environ or not os.environ.get("HOME"):
     os.environ["HOME"] = "/vol1/1000/lxc"
 logger.info("HOME=%s", os.environ.get("HOME", "NOT SET"))
 
-APP_VERSION = "3.1.9"
+APP_VERSION = "2.5.2"
 # --- Paths ---
 APP_ROOT = os.path.normpath(os.environ.get("TRIM_APPDEST", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")))
 UI_DIR = os.path.join(APP_ROOT, "ui")
@@ -712,7 +715,7 @@ _DATA_DIR = os.environ.get("TRIM_PKGVAR", "")
 if _DATA_DIR:
     _DATA_DIR = os.path.join(_DATA_DIR, "tasks")
 else:
-    _DATA_DIR = "/tmp/fnlxc_tasks"
+    _DATA_DIR = "/tmp/lxcmanager_tasks"
 
 def _task_path(mode, key):
     safe = re.sub(r'[^a-zA-Z0-9_.-]', '_', key)
@@ -960,6 +963,14 @@ LXC_CMDS = {
     "download": "/usr/share/lxc/templates/lxc-download",
 }
 
+def download_template(mirror):
+    parsed = urlsplit(mirror if "://" in mirror else "//" + mirror)
+    private = os.path.join(APP_ROOT, "templates", "lxc-download-mirror")
+    if parsed.path.rstrip("/") == "/lxc-images" and os.path.isfile(private):
+        return private, parsed.netloc
+    return LXC_CMDS["download"], parsed.netloc
+
+
 def run_lxc(bin_key, args, timeout=30):
     binary = LXC_CMDS.get(bin_key, bin_key)
     # 不加 -P，让 LXC 用默认路径 /var/lib/lxc（fnOS 系统默认）
@@ -1040,63 +1051,16 @@ async def async_run_lxc(bin_key, args, timeout=30):
     return await loop.run_in_executor(None, run_lxc, bin_key, args, timeout)
 
 async def async_list_containers():
-    """异步版 list_containers，内部所有 run_lxc 调用走 async_run_lxc"""
-    result = await async_run_lxc("ls", ["--fancy"])
-    if result["code"] != 0:
-        return []
+    rows = parse_container_states(await async_run_lxc("ls", ["--fancy"], timeout=5))
+    loop = asyncio.get_running_loop()
+    summaries = await asyncio.gather(*(
+        loop.run_in_executor(_summary_workers, get_container_summary, name, state)
+        for name, state in rows
+    ))
+    return sort_container_summaries(summaries)
 
-    containers = []
-    lines = result["stdout"].strip().split("\n")
-    if len(lines) < 2:
-        return []
 
-    data_start = 1
-    if len(lines) > 2 and lines[1].strip().startswith("-"):
-        data_start = 2
-
-    for line in lines[data_start:]:
-        if not line.strip():
-            continue
-        parts = line.split(None, 7)
-        if len(parts) < 2:
-            continue
-        name = parts[0]
-        # 过滤快照容器（命名规则: {容器名}-snap-{自定义名称或时间戳}）
-        if '-snap-' in name:
-            continue
-        state = parts[1].lower() if len(parts) > 1 else "unknown"
-        meta, _ = read_metadata(name)
-        info, _ = await async_get_container_info(name)
-        containers.append({
-            "name": name, "state": state,
-            "ips": info.get("ip", []),
-            "ipv4": info.get("ipv4", []),
-            "ipv6": info.get("ipv6", []),
-            "pid": info.get("pid", 0),
-            "autostart": info.get("autostart", False),
-            "os": info.get("os", ""), "release": info.get("release", ""),
-            "memory_used": info.get("memory_used", 0),
-            "memory_limit": info.get("memory_limit", 0),
-            "cpu_usage": info.get("cpu_usage", 0),
-            "cpu_cores": info.get("cpu_cores", 0),
-            "processes": info.get("processes", 0),
-            "uptime": info.get("uptime", ""),
-            "created_at": info.get("created_at", ""),
-            "snapshots": info.get("snapshots", 0),
-            "backups": info.get("backups", 0),
-            "network_rx": info.get("network_rx", 0),
-            "network_tx": info.get("network_tx", 0),
-            "network_rx_rate": info.get("network_rx_rate", 0),
-            "network_tx_rate": info.get("network_tx_rate", 0),
-            "disk_used": info.get("disk_used", 0),
-            "disk_limit": info.get("disk_limit", 0),
-            "description": meta.get("description", ""),
-            "webui_url": meta.get("webui_url", ""),
-            "container_order": meta.get("container_order", 0),
-        })
-
-    containers.sort(key=lambda c: (c.get("container_order", 0) or 0, c["name"]))
-    return containers
+_summary_workers = ThreadPoolExecutor(max_workers=4, thread_name_prefix="lxc-summary")
 
 async def async_get_container_info(name):
     """异步版 get_container_info — 委托至同步版"""
@@ -1247,72 +1211,47 @@ def delete_metadata(name, key):
 
 # ── Container parsing (enhanced) ─────────────────
 
-def list_containers():
-    """增强版：读取全部容器 + 元数据 + 状态"""
-    result = run_lxc("ls", ["--fancy"])
+def parse_container_states(result):
+    """解析 LXC 列表，保留容器名称与状态，过滤旧式快照容器。"""
     if result["code"] != 0:
         return []
+    rows = []
+    for line in result["stdout"].strip().splitlines()[1:]:
+        fields = line.split()
+        if len(fields) >= 2 and "-snap-" not in fields[0] and validate_container_name(fields[0]):
+            rows.append((fields[0], fields[1].lower()))
+    return rows
 
-    containers = []
-    lines = result["stdout"].strip().split("\n")
-    if len(lines) < 2:
-        return []
 
-    data_start = 1
-    if len(lines) > 2 and lines[1].strip().startswith("-"):
-        data_start = 2
+def sort_container_summaries(summaries):
+    return sorted(summaries, key=lambda c: (c["container_order"], c["name"]))
 
-    for line in lines[data_start:]:
-        if not line.strip():
-            continue
-        parts = line.split(None, 7)
-        if len(parts) < 2:
-            continue
-        name = parts[0]
-        # 过滤快照容器（命名规则: {容器名}-snap-{自定义名称或时间戳}）
-        if '-snap-' in name:
-            continue
-        state = parts[1].lower() if len(parts) > 1 else "unknown"
 
-        # Read metadata from config
-        meta, _ = read_metadata(name)
+def get_container_summary(name, state=None):
+    # 只有单容器查询才尝试进入容器来补查 IP。
+    info, _ = get_container_info(name, allow_ip_attach=state is None)
+    if info is None:
+        if state is None:
+            return None
+        # 容器可能在 ls 与 info 之间停止或删除；不要丢掉整个列表。
+        info = empty_container_info(name)
+    keys = ("name", "state", "ipv4", "ipv6", "pid", "autostart", "os", "release",
+            "memory_used", "memory_limit", "cpu_usage", "cpu_cores", "processes",
+            "uptime", "created_at", "snapshots", "backups", "network_rx", "network_tx",
+            "network_rx_rate", "network_tx_rate", "disk_used", "disk_limit", "backend_type")
+    summary = {key: info[key] for key in keys}
+    if summary["state"] == "unknown" and state is not None:
+        summary["state"] = state
+    summary["ips"] = info["ip"]
+    meta, _ = read_metadata(name)
+    summary.update((key, meta[key]) for key in ("description", "webui_url", "container_order"))
+    return summary
 
-        # Get detailed info
-        info, _ = get_container_info(name)
 
-        containers.append({
-            "name": name,
-            "state": state,
-            "ips": info.get("ip", []),
-            "ipv4": info.get("ipv4", []),
-            "ipv6": info.get("ipv6", []),
-            "pid": info.get("pid", 0),
-            "autostart": info.get("autostart", False),
-            "os": info.get("os", ""),
-            "release": info.get("release", ""),
-            "memory_used": info.get("memory_used", 0),
-            "memory_limit": info.get("memory_limit", 0),
-            "cpu_usage": info.get("cpu_usage", 0),
-            "cpu_cores": info.get("cpu_cores", 0),
-            "processes": info.get("processes", 0),
-            "uptime": info.get("uptime", ""),
-            "created_at": info.get("created_at", ""),
-            "snapshots": info.get("snapshots", 0),
-            "backups": info.get("backups", 0),
-            "network_rx": info.get("network_rx", 0),
-            "network_tx": info.get("network_tx", 0),
-            "network_rx_rate": info.get("network_rx_rate", 0),
-            "network_tx_rate": info.get("network_tx_rate", 0),
-            "disk_used": info.get("disk_used", 0),
-            "disk_limit": info.get("disk_limit", 0),
-            "description": meta.get("description", ""),
-            "webui_url": meta.get("webui_url", ""),
-            "container_order": meta.get("container_order", 0),
-        })
+def list_containers():
+    rows = parse_container_states(run_lxc("ls", ["--fancy"], timeout=5))
+    return sort_container_summaries(get_container_summary(name, state) for name, state in rows)
 
-    # Sort by container_order then name
-    containers.sort(key=lambda c: (c.get("container_order", 0) or 0, c["name"]))
-    return containers
 
 # ── Cgroup helpers ──────────────────────────────
 
@@ -1414,77 +1353,258 @@ def read_container_cpu_cores(name):
         pass
     return 0
 
-def get_container_info(name):
-    """获取容器详细状态"""
-    result = run_lxc("info", ["-n", name])
-    if result["code"] != 0:
-        return None, result["stderr"]
+_DISK_CACHE_TTL = 300
+_DISK_RETRY_TTL = 60
+_disk_cache = {}
+_disk_pending = set()
+_disk_lock = threading.Lock()
+_disk_workers = ThreadPoolExecutor(max_workers=1, thread_name_prefix="lxc-disk")
 
-    info = {"name": name, "state": "unknown", "pid": 0, "ip": [],
+
+def _measure_disk_usage(rootfs, identity, previous):
+    size, ttl = previous, _DISK_RETRY_TTL
+    try:
+        # Apparent bytes, matching the original UI. Stay on the root filesystem
+        # and skip guest runtime directories, including same-filesystem mounts there.
+        excludes = ["--exclude=" + os.path.join(glob.escape(rootfs), d)
+                    for d in ("proc", "sys", "dev", "run")]
+        result = subprocess.run(
+            ["du", "-sbx", *excludes, "--", rootfs],
+            capture_output=True, text=True, timeout=15,
+        )
+        if result.returncode == 0 and result.stdout:
+            size = int(result.stdout.split()[0])
+            ttl = _DISK_CACHE_TTL
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        pass
+    finally:
+        with _disk_lock:
+            _disk_pending.remove(rootfs)
+            _disk_cache.pop(rootfs, None)
+            _disk_cache[rootfs] = (identity, time.monotonic() + ttl, size)
+            if len(_disk_cache) > 512:
+                del _disk_cache[next(iter(_disk_cache))]
+
+
+def cached_disk_usage(rootfs):
+    rootfs = os.path.abspath(rootfs)
+    try:
+        st = os.stat(rootfs)
+        if not stat.S_ISDIR(st.st_mode):
+            return 0
+    except OSError:
+        return 0
+    identity = (st.st_dev, st.st_ino)
+    with _disk_lock:
+        cached_identity, expires, size = _disk_cache.get(rootfs, (None, 0, 0))
+        if cached_identity != identity:
+            expires, size = 0, 0
+        if expires <= time.monotonic() and rootfs not in _disk_pending and len(_disk_pending) < 16:
+            _disk_pending.add(rootfs)
+            _disk_workers.submit(_measure_disk_usage, rootfs, identity, size)
+        return size
+
+
+def count_snapshot_dirs(name, managed):
+    if managed:
+        directory = os.path.join(LXC_PATH, name, SNAP_DIRNAME)
+        prefix = ""
+    else:
+        directory = LXC_PATH
+        prefix = f"{name}-snap-"
+    try:
+        with os.scandir(directory) as entries:
+            return sum(entry.name.startswith(prefix) and entry.is_dir() for entry in entries)
+    except OSError:
+        return 0
+
+
+def count_backup_files(directory):
+    try:
+        with os.scandir(directory) as entries:
+            return sum(entry.name.endswith(".zfs.xz") and entry.is_file() for entry in entries)
+    except OSError:
+        return 0
+
+
+def container_stats(rows):
+    running = sum(state == "running" for _, state in rows)
+    frozen = sum(state == "frozen" for _, state in rows)
+    snapshots = sum(count_snapshot_dirs(name, container_is_zfs(name)) for name, _ in rows)
+    backups = 0
+    try:
+        with os.scandir(load_settings()["backup_path"]) as entries:
+            backups = sum(count_backup_files(entry.path) for entry in entries if entry.is_dir())
+    except OSError:
+        pass
+    return {"total": len(rows), "running": running, "frozen": frozen,
+            "stopped": len(rows) - running - frozen, "snapshots": snapshots,
+            "backups": backups, "lxc_path": LXC_PATH, "lxc_version": ""}
+
+
+def read_rootfs_os(rootfs):
+    rootfs = os.path.realpath(rootfs)
+    try:
+        path = os.path.realpath(os.path.join(rootfs, "etc", "os-release"))
+        if os.path.commonpath((rootfs, path)) != rootfs:
+            return ""
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, encoding="utf-8", errors="replace") as f:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                return ""
+            values = dict(line.split("=", 1) for line in f.read(8192).splitlines() if "=" in line)
+        return values.get("PRETTY_NAME", values.get("NAME", "")).strip('"\'')
+    except (OSError, ValueError):
+        return ""
+
+
+def read_container_uptime(pid):
+    if pid <= 0:
+        return ""
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            start_ticks = int(f.read().rsplit(")", 1)[1].split()[19])
+        with open("/proc/uptime") as f:
+            seconds = max(0, int(float(f.read().split()[0]) - start_ticks / os.sysconf("SC_CLK_TCK")))
+    except (OSError, ValueError, IndexError):
+        return ""
+    days, seconds = divmod(seconds, 86400)
+    hours, seconds = divmod(seconds, 3600)
+    return (f"{days}天" if days else "") + f"{hours}时{seconds // 60}分"
+
+
+def empty_container_info(name):
+    return {"name": name, "state": "unknown", "pid": 0, "ip": [],
             "ipv4": [], "ipv6": [],
-            "memory_used": 0, "memory_limit": 0, "cpu_usage": 0,
+            "memory_used": 0, "memory_limit": 0, "cpu_usage": 0, "cpu_cores": 0,
             "autostart": False, "os": "", "release": "", "uptime": "",
-            "created_at": "", "processes": 0, "snapshots": 0,
+            "created_at": "", "processes": 0, "snapshots": 0, "backups": 0,
             "network_rx": 0, "network_tx": 0,
             "network_rx_rate": 0, "network_tx_rate": 0,
-            "disk_used": 0, "disk_limit": 0}
+            "disk_used": 0, "disk_limit": 0, "backend_type": "dir"}
 
-    for line in result["stdout"].split("\n"):
-        line = line.strip()
-        if ":" not in line:
+
+def read_lxc_status(name, *, raw_stats=False):
+    args = ["-n", name]
+    if raw_stats:
+        args.append("-H")  # lxc-info --no-humanize: use exact byte counters.
+    result = run_lxc("info", args, timeout=3)
+    if result["code"] != 0:
+        return None, result["stderr"] or "无法读取容器状态"
+
+    info = empty_container_info(name)
+    seen_network = set()
+    byte_fields = {"memory use": "memory_used", "memory limit": "memory_limit",
+                   "rx bytes": "network_rx", "tx bytes": "network_tx"}
+    units = {"kib": 1024, "mib": 1024**2, "gib": 1024**3, "tib": 1024**4,
+             "kb": 1024, "mb": 1024**2, "gb": 1024**3, "tb": 1024**4}
+    for line in result["stdout"].splitlines():
+        key, sep, val = line.partition(":")
+        if not sep:
             continue
-        key, val = line.split(":", 1)
         key, val = key.strip().lower(), val.strip()
         if key == "name": info["name"] = val
         elif key == "state": info["state"] = val.lower()
         elif key == "pid": info["pid"] = parse_int(val)
-        elif key == "ip":
-            info["ip"].extend([v.strip() for v in val.split() if v.strip()])
-        elif key == "memory use":
-            m = re.match(r"([\d.]+)\s*(\w+)", val)
-            if m:
-                num, unit = float(m.group(1)), m.group(2).lower()
-                multipliers = {"kib": 1024, "mib": 1024*1024, "gib": 1024*1024*1024,
-                               "kb": 1024, "mb": 1024*1024, "gb": 1024*1024*1024}
-                info["memory_used"] = int(num * multipliers.get(unit, 1))
-        elif key == "memory limit":
-            m = re.match(r"([\d.]+)\s*(\w+)", val)
-            if m:
-                num, unit = float(m.group(1)), m.group(2).lower()
-                multipliers = {"kib": 1024, "mib": 1024*1024, "gib": 1024*1024*1024}
-                info["memory_limit"] = int(num * multipliers.get(unit, 1))
-        elif key == "cpu use":
-            m = re.search(r"[\d.]+", val)
-            if m: info["cpu_usage"] = float(m.group())
+        elif key == "ip": info["ip"].extend(val.split())
         elif key == "processes": info["processes"] = parse_int(val)
         elif key == "autostart": info["autostart"] = val.lower() == "yes"
         elif key == "created": info["created_at"] = val
-        # 创建时间兜底：用容器目录的 mtime
-        if not info["created_at"]:
-            try:
-                info["created_at"] = str(int(os.stat(os.path.join(LXC_PATH, name)).st_mtime))
-            except Exception:
-                pass
         elif key == "os": info["os"] = val
         elif key == "release": info["release"] = val
         elif key == "uptime": info["uptime"] = val
-        elif key == "snapshots": info["snapshots"] = parse_int(val)
-        elif key == "rx bytes":
-            m = re.match(r"([\d.]+)\s*(\w+)", val)
-            if m:
-                num, unit = float(m.group(1)), m.group(2).lower()
-                multipliers = {"b": 1, "bytes": 1, "kib": 1024, "kiB": 1024, "kb": 1024,
-                              "mib": 1024*1024, "miB": 1024*1024, "mb": 1024*1024,
-                              "gib": 1024*1024*1024, "giB": 1024*1024*1024, "gb": 1024*1024*1024}
-                info["network_rx"] = int(num * multipliers.get(unit, 1))
-        elif key == "tx bytes":
-            m = re.match(r"([\d.]+)\s*(\w+)", val)
-            if m:
-                num, unit = float(m.group(1)), m.group(2).lower()
-                multipliers = {"b": 1, "bytes": 1, "kib": 1024, "kiB": 1024, "kb": 1024,
-                              "mib": 1024*1024, "miB": 1024*1024, "mb": 1024*1024,
-                              "gib": 1024*1024*1024, "giB": 1024*1024*1024, "gb": 1024*1024*1024}
-                info["network_tx"] = int(num * multipliers.get(unit, 1))
+        elif key in byte_fields:
+            match = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)(?:\s*(\w+))?", val)
+            if match:
+                amount, unit = match.groups()
+                quantity = int(amount) if amount.isdigit() else float(amount)
+                value = int(quantity * units.get((unit or "").lower(), 1))
+                field = byte_fields[key]
+                if field.startswith("network_"):
+                    info[field] += value  # one pair per reported link
+                    seen_network.add(field)
+                else:
+                    info[field] = value
+    info["has_network_counters"] = len(seen_network) == 2
+    return info, None
+
+
+def read_io_counters(cgroup):
+    """Return cumulative block I/O bytes, or None when this host exposes no io.stat."""
+    read, written = 0, 0
+    try:
+        with open(os.path.join(cgroup, "io.stat")) as f:
+            for line in f:
+                fields = dict(part.split("=", 1) for part in line.split()[1:] if "=" in part)
+                read += int(fields.get("rbytes", 0))
+                written += int(fields.get("wbytes", 0))
+    except (OSError, ValueError):
+        return None, None
+    return read, written
+
+
+def metrics_cgroup(name, pid):
+    base = "/sys/fs/cgroup"
+    try:
+        with open(f"/proc/{pid}/cgroup") as f:
+            for line in f:
+                if not line.startswith("0::"):
+                    continue
+                parts = line[3:].strip().strip("/").split("/")
+                for i, part in enumerate(parts):
+                    if part == f"lxc.payload.{name}" or (
+                        part in ("lxc", "lxc.payload") and parts[i + 1:i + 2] == [name]
+                    ):
+                        end = i + (1 if part == f"lxc.payload.{name}" else 2)
+                        return os.path.join(base, *parts[:end])
+    except OSError:
+        pass
+    return os.path.join(base, f"lxc.payload.{name}")
+
+
+def collect_container_metrics(name):
+    info, error = read_lxc_status(name, raw_stats=True)
+    if info is None:
+        return None, error
+    sample = dict(state=info["state"], pid=info["pid"], sampled_at=time.monotonic(),
+                  cpu_usec=None, cpu_cores=None, memory=None, rx=None, tx=None, read=None, write=None)
+    if info["state"] not in ("running", "frozen"):
+        return sample, None
+    cgroup = metrics_cgroup(name, info["pid"])
+    try:
+        with open(os.path.join(cgroup, "cpu.stat")) as f:
+            for line in f:
+                key, value = line.split(None, 1)
+                if key == "usage_usec":
+                    sample["cpu_usec"] = int(value)
+                    break
+    except (OSError, ValueError):
+        pass
+    sample["cpu_cores"] = read_container_cpu_cores(name) or os.cpu_count() or 1
+    try:
+        with open(os.path.join(cgroup, "memory.current")) as f:
+            sample["memory"] = int(f.read().strip())
+    except (OSError, ValueError):
+        sample["memory"] = info["memory_used"] or None
+    if info["has_network_counters"]:
+        sample["rx"], sample["tx"] = info["network_rx"], info["network_tx"]
+    sample["read"], sample["write"] = read_io_counters(cgroup)
+    return sample, None
+
+
+def get_container_info(name, allow_ip_attach=True):
+    """读取状态和实时计数；磁盘占用在独立线程中刷新。"""
+    info, error = read_lxc_status(name)
+    if info is None:
+        return None, error
+    info.pop("has_network_counters")
+
+    # 创建时间兜底：用容器目录的 mtime
+    if not info["created_at"]:
+        try:
+            info["created_at"] = str(int(os.stat(os.path.join(LXC_PATH, name)).st_mtime))
+        except Exception:
+            pass
 
     # Fallback: read autostart from config file (lxc-info may not output it in LXC 5.0+)
     config_path = os.path.join(LXC_PATH, name, "config")
@@ -1500,20 +1620,21 @@ def get_container_info(name):
 
     # Fallback: get IPs via lxc-attach + ip addr (with timeout to avoid hanging)
     if info["state"] == "running" and not info["ip"]:
-        try:
-            r = run_lxc("attach", ["-n", name, "--", "ip", "addr", "show"], 5)
-            if r["code"] == 0:
-                for line in r["stdout"].split("\n"):
-                    m = re.search(r"inet\s+(\d+\.\d+\.\d+\.\d+)", line)
-                    if m:
-                        info["ip"].append(m.group(1))
-                    m6 = re.search(r"inet6\s+([0-9a-f:]+)", line)
-                    if m6:
-                        addr = m6.group(1)
-                        if addr not in info["ipv6"]:
-                            info["ipv6"].append(addr)
-        except Exception:
-            pass
+        if allow_ip_attach:
+            try:
+                r = run_lxc("attach", ["-n", name, "--", "ip", "addr", "show"], 5)
+                if r["code"] == 0:
+                    for line in r["stdout"].split("\n"):
+                        m = re.search(r"inet\s+(\d+\.\d+\.\d+\.\d+)", line)
+                        if m:
+                            info["ip"].append(m.group(1))
+                        m6 = re.search(r"inet6\s+([0-9a-f:]+)", line)
+                        if m6:
+                            addr = m6.group(1)
+                            if addr not in info["ipv6"]:
+                                info["ipv6"].append(addr)
+            except Exception:
+                pass
         # Also try via dnsmasq leases file (multiple possible paths)
         if not info["ip"]:
             for leases_path in (
@@ -1542,100 +1663,13 @@ def get_container_info(name):
             if addr not in info["ipv4"]:
                 info["ipv4"].append(addr)
 
-    # ── OS / Release / Arch / Uptime（需要从容器内部读取）────────────
-    # 容器运行时：用 lxc-attach；停止时：直接从 rootfs 读 /etc/os-release
     rootfs = get_container_rootfs(name)
-    _os, _release, _arch, _uptime = "", "", "", ""
-
-    def _read_os_release(rfs):
-        os_info = {}
-        path = os.path.join(rfs, "etc", "os-release")
-        if os.path.isfile(path):
-            try:
-                with open(path) as f:
-                    for line in f:
-                        line = line.strip()
-                        if "=" in line:
-                            k, v = line.split("=", 1)
-                            v = v.strip('"').strip("'")
-                            os_info[k] = v
-            except Exception:
-                pass
-        return os_info
-
-    if info["state"] == "running":
-        # 运行时：用 lxc-attach（带 5 秒超时避免挂起）
-        for cmd, key, selector in [
-            (["cat", "/etc/os-release"], "os_release", ["PRETTY_NAME", "NAME"]),
-            (["uname", "-m"], "arch", None),
-            (["cat", "/proc/uptime"], "uptime", None),
-        ]:
-            try:
-                r = run_lxc("attach", ["-n", name, "--"] + cmd, 5)
-                if r["code"] == 0:
-                    output = r["stdout"].strip()
-                    if key == "os_release":
-                        for sel in selector:
-                            if sel in output:
-                                _os = output.split(sel)[1].split("=")[1].strip('"').strip("'") if "=" in output else output
-                                break
-                        # 提取 NAME=
-                        for line in output.split("\n"):
-                            if line.startswith("PRETTY_NAME="):
-                                _os = line.split("=", 1)[1].strip('"').strip("'")
-                                break
-                            elif line.startswith("NAME=") and not _os:
-                                _os = line.split("=", 1)[1].strip('"').strip("'")
-                    elif key == "arch":
-                        _arch = output
-                    elif key == "uptime":
-                        # uptime = "1234.5 5678.9" → 取第一个数（系统运行秒数）
-                        first = output.split()[0] if output else "0"
-                        try:
-                            secs = float(first)
-                            days = int(secs // 86400)
-                            hours = int((secs % 86400) // 3600)
-                            mins = int((secs % 3600) // 60)
-                            _uptime = f"{days}天{hours}时{mins}分" if days > 0 else f"{hours}时{mins}分"
-                        except Exception:
-                            _uptime = output
-            except Exception:
-                pass
-    else:
-        # 停止时：从 rootfs 直接读
-        if rootfs and os.path.isdir(rootfs):
-            os_info = _read_os_release(rootfs)
-            _os = os_info.get("PRETTY_NAME", os_info.get("NAME", ""))
-            try:
-                uname_path = os.path.join(rootfs, "bin", "uname")
-                if os.path.exists(uname_path):
-                    r = subprocess.run([uname_path, "-m"], capture_output=True, text=True, timeout=3)
-                    if r.returncode == 0:
-                        _arch = r.stdout.strip()
-            except Exception:
-                pass
-
-    if _os:
-        info["os"] = _os
-    if _arch:
-        info["arch"] = _arch
-    if _uptime:
-        info["uptime"] = _uptime
-
-    # Count snapshots: btrfs 快照优先，否则用目录扫描（lxc-copy -s 创建的 CoW 快照容器）
-    snap_count = 0
-    if container_is_zfs(name):
-        dataset = zfs_container_dataset(name)
-        if dataset:
-            snaps = zfs_list_snapshots(dataset, ZFS_POOL)
-            snap_count = len(snaps)
-    else:
-        if os.path.isdir(LXC_PATH):
-            prefix = f"{name}-snap-"
-            for entry in os.listdir(LXC_PATH):
-                if entry.startswith(prefix) and os.path.isdir(os.path.join(LXC_PATH, entry)):
-                    snap_count += 1
-    info["snapshots"] = snap_count
+    info["os"] = read_rootfs_os(rootfs) or info["os"]
+    info["arch"] = os.uname().machine
+    if info["state"] in ("running", "frozen"):
+        info["uptime"] = read_container_uptime(info["pid"]) or info["uptime"]
+    managed = container_is_zfs(name)
+    info["snapshots"] = count_snapshot_dirs(name, managed)
 
     # MAC 与权限模式：从 config 读真实值，前端元数据页据此回填
     info["privileged"] = True
@@ -1648,40 +1682,18 @@ def get_container_info(name):
                     _t = _line.strip()
                     if _t.startswith("lxc.net.0.hwaddr"):
                         info["mac"] = _t.split("=", 1)[1].strip()
+                    elif _t.startswith("lxc.arch") and "=" in _t:
+                        info["arch"] = _t.split("=", 1)[1].strip() or info["arch"]
                     elif _t.startswith("lxc.idmap"):
                         _has_idmap = True
                 info["privileged"] = not _has_idmap
     except Exception:
         pass
 
-    # 从 config 真实检测存储后端（API 字段名沿用，前端不用改）
-    if container_is_zfs(name):
-        info["backend_type"] = "btrfs" if STORAGE_IS_BTRFS else "dir"
-        info["zfs_dataset"] = zfs_container_dataset(name) or ""
-    else:
-        info["backend_type"] = "dir"
-        info["zfs_dataset"] = ""
-
-    # Count backups
-    try:
-        info["backups"] = len(list_backups(name))
-    except Exception:
-        info["backups"] = 0
-
-    # Disk usage: du -sb on rootfs (exclude /proc and /sys)
-    rootfs_path = os.path.join(LXC_PATH, name, "rootfs")
-    if os.path.isdir(rootfs_path):
-        try:
-            du_r = subprocess.run(
-                ["du", "-sb", "--exclude=/proc", "--exclude=/sys", rootfs_path],
-                capture_output=True, text=True, timeout=15
-            )
-            if du_r.returncode == 0:
-                m = re.match(r"(\d+)", du_r.stdout.strip())
-                if m:
-                    info["disk_used"] = int(m.group(1))
-        except Exception:
-            pass
+    info["backend_type"] = "btrfs" if managed and STORAGE_IS_BTRFS else "dir"
+    info["zfs_dataset"] = (zfs_container_dataset(name) or "") if managed else ""
+    info["backups"] = count_backup_files(os.path.join(load_settings()["backup_path"], name))
+    info["disk_used"] = cached_disk_usage(rootfs)
 
     # Network rate: compute delta from previous sample
     now = time.time()
@@ -2506,16 +2518,16 @@ def write_container_network_config(name):
 
 # ── System info ──────────────────────────────────
 
-def _is_ovs_bridge(name):
-    """检测是否是 OVS 网桥"""
+def _ovs_bridges():
+    """Read all OVS bridges in one query."""
     try:
         r = subprocess.run(
-            ["ovs-vsctl", "br-exists", name],
+            ["ovs-vsctl", "--timeout=3", "list-br"],
             capture_output=True, text=True, timeout=5
         )
-        return r.returncode == 0
-    except Exception:
-        return False
+        return set(r.stdout.splitlines()) if r.returncode == 0 else set()
+    except (OSError, subprocess.TimeoutExpired):
+        return set()
 
 def _iface_kind(name, iftype):
     """把接口归成人能看懂的几类，用于仪表盘精简展示"""
@@ -2567,6 +2579,7 @@ def list_interfaces():
     """列出网络接口，含 OVS 标记、IP 与分类"""
     interfaces = []
     addrs = _iface_addrs()
+    ovs = _ovs_bridges()
     sys_net = "/sys/class/net"
     if os.path.isdir(sys_net):
         for iface in sorted(os.listdir(sys_net)):
@@ -2581,7 +2594,7 @@ def list_interfaces():
                     "name": iface,
                     "type": type_map.get(iftype, "unknown"),
                     "kind": _iface_kind(iface, iftype),
-                    "is_ovs": _is_ovs_bridge(iface),
+                    "is_ovs": iface in ovs,
                     "ipv4": a.get("ipv4", []),
                     "ipv6": a.get("ipv6", []),
                 })
@@ -2662,14 +2675,22 @@ if HAS_AIOHTTP:
             info.update(meta)
         return web.json_response({"success": True, "data": info})
 
+    async def handle_metrics(request):
+        name = request.match_info["name"]
+        if not validate_container_name(name):
+            return web.json_response({"success": False, "error": "容器名称格式无效"}, status=400)
+        sample, error = await asyncio.to_thread(collect_container_metrics, name)
+        if sample is None:
+            return web.json_response({"success": False, "error": error}, status=404)
+        return web.json_response({"success": True, "data": sample}, headers={"Cache-Control": "no-store"})
+
     async def handle_get(request):
         name = request.match_info["name"]
         if not validate_container_name(name):
             return web.json_response({"success": False, "error": "容器名称格式无效"}, status=400)
-        cons = await async_list_containers()
-        for c in cons:
-            if c["name"] == name:
-                return web.json_response({"success": True, "data": c})
+        summary = await asyncio.to_thread(get_container_summary, name)
+        if summary is not None:
+            return web.json_response({"success": True, "data": summary})
         return web.json_response({"success": False, "error": f"容器 {name} 未找到"}, status=404)
 
     # ── State actions ──
@@ -3406,8 +3427,7 @@ if HAS_AIOHTTP:
             # ── 走官方 lxc-download 模板 + 清华镜像源 ──
             settings = load_settings()
             mirror = settings.get("lxc_mirror", "https://images.linuxcontainers.org")
-            m = re.match(r"^https?://([^/]+)", mirror)
-            server = m.group(1) if m else mirror
+            template_path, server = download_template(mirror)
 
             # btrfs backend：预建 rootfs 子卷 + 写 config（不依赖 lxc-create -B 任何后端）
             if not STORAGE_IS_BTRFS:
@@ -3433,19 +3453,13 @@ if HAS_AIOHTTP:
                 f.write("lxc.apparmor.profile = unconfined\n")
                 f.write("lxc.apparmor.allow_nesting = 1\n")
             # 下载 rootfs（用 lxc-download 模板，先落到临时目录再 rsync 进子卷）
-            lxc_args = [
-                "-n", name, "-t", "download", "--",
-                "--server", server, "--dist", distro_key, "--arch", arch,
-            ]
-            if release:
-                lxc_args.extend(["--release", release])
             # 先在临时目录下载，解压后 rsync 进子卷
             tmp_download = os.path.join(LXC_PATH, f".{name}.download")
             os.makedirs(tmp_download, exist_ok=True)
             tmp_rootfs = os.path.join(tmp_download, "rootfs")
             # 临时用 dir 模式下载
             dir_lxc_args = [
-                "-n", f".{name}.tmp", "-t", "download", "--",
+                "-n", f".{name}.tmp", "-t", template_path, "--",
                 "--server", server, "--dist", distro_key, "--arch", arch,
             ]
             if release:
@@ -3756,12 +3770,11 @@ if HAS_AIOHTTP:
             settings = load_settings()
             mirror = settings.get("lxc_mirror", "https://images.linuxcontainers.org")
             cache_base = settings.get("cache_dir", TEMPLATE_CACHE_DIR)
-            m = re.match(r"^https?://([^/]+)", mirror)
-            mirror_host = m.group(1) if m else mirror
+            template_path, mirror_host = download_template(mirror)
             logger.info("mirror_host=%s", mirror_host)
 
             # Run lxc-download --list to get all versions
-            r = await async_run_lxc("download", ["--list", "--server", mirror_host], timeout=60)
+            r = await async_run_lxc(template_path, ["--list", "--server", mirror_host], timeout=60)
             logger.info("lxc-download rc=%d stderr=%s", r["code"], r["stderr"][:200])
             # lxc-download --list returns RC=1 even on success (has valid stdout)
             # Treat as success if stdout has the expected header line
@@ -4523,6 +4536,19 @@ if HAS_AIOHTTP:
             return web.json_response({"success": False, "error": f"无效的数据: {e}"}, status=400)
 
         s = load_settings()
+        app_dirs = [APP_ROOT, os.path.dirname(SETTINGS_FILE), "/var/apps/lxcmanager"]
+        app_dirs.extend(os.environ[key] for key in ("TRIM_PKGVAR", "TRIM_PKGHOME", "TRIM_PKGTMP", "TRIM_PKGMETA")
+                        if os.environ.get(key))
+        app_dirs = [os.path.realpath(path) for path in app_dirs]
+        for key in ("lxc_path", "backup_path", "cache_dir"):
+            path = body.get(key, s.get(key))
+            if not isinstance(path, str) or not os.path.isabs(path) or any(c in path for c in "\r\n\0"):
+                return web.json_response({"success": False, "error": f"{key} 必须是有效的绝对路径"}, status=400)
+            resolved = os.path.realpath(path)
+            if any(resolved == app or resolved.startswith(app.rstrip("/") + "/") for app in app_dirs) or re.match(
+                r"^/(?:vol[0-9]+|usr/local/apps)/@app(?:conf|data|home|temp|meta|center)/lxcmanager(?:/|$)", resolved
+            ):
+                return web.json_response({"success": False, "error": f"{key} 请使用应用目录以外的存储路径"}, status=400)
         old_pool = s.get("zfs_pool", "")
         new_pool = body.get("zfs_pool", "")
 
@@ -4580,46 +4606,21 @@ if HAS_AIOHTTP:
 
     # ── System info ──
     async def handle_interfaces(request):
-        return web.json_response({"success": True, "data": list_interfaces()})
+        return web.json_response({"success": True, "data": await asyncio.to_thread(list_interfaces)})
 
     async def handle_cpus(request):
         return web.json_response({"success": True, "data": get_cpu_info()})
 
     async def handle_stats(request):
         """系统统计：容器总数、运行数、快照数、备份数"""
-        cons = await async_list_containers()
-        total = len(cons)
-        running = sum(1 for c in cons if c["state"] == "running")
-        frozen = sum(1 for c in cons if c["state"] == "frozen")
-        stopped = total - running - frozen
-        # 遍历容器累加快照数
-        total_snapshots = sum(c.get("snapshots", 0) for c in cons)
-        # 扫描备份目录统计备份数
-        total_backups = 0
-        settings = load_settings()
-        backup_path = settings.get("backup_path", "/vol1/1000/lxc/bak")
-        if os.path.isdir(backup_path):
-            for entry in os.listdir(backup_path):
-                entry_path = os.path.join(backup_path, entry)
-                if os.path.isdir(entry_path):
-                    try:
-                        total_backups += len(glob.glob(os.path.join(entry_path, "*.zfs.xz")))
-                    except Exception:
-                        pass
-        # LXC version
-        lxc_ver = ""
-        ver_r = await async_run_lxc("ls", ["--version"], timeout=5)
+        ls_r, ver_r = await asyncio.gather(
+            async_run_lxc("ls", ["--fancy"], timeout=5),
+            async_run_lxc("ls", ["--version"], timeout=5),
+        )
+        data = await asyncio.to_thread(container_stats, parse_container_states(ls_r))
         if ver_r["code"] == 0:
-            lxc_ver = ver_r["stdout"].strip()
-        return web.json_response({
-            "success": True,
-            "data": {
-                "total": total, "running": running, "stopped": stopped, "frozen": frozen,
-                "snapshots": total_snapshots, "backups": total_backups,
-                "lxc_version": lxc_ver,
-                "lxc_path": LXC_PATH,
-            }
-        })
+            data["lxc_version"] = ver_r["stdout"].strip()
+        return web.json_response({"success": True, "data": data})
 
     # ── Logs handler ──
     async def handle_logs(request):
@@ -4664,6 +4665,7 @@ if HAS_AIOHTTP:
             ("POST", "/api/lxc/create/from-snapshot", handle_create_from_snapshot),
             ("POST", "/api/lxc/create/from-backup", handle_create_from_backup),
             ("GET", "/api/lxc/{name}/info", handle_info),
+            ("GET", "/api/lxc/{name}/metrics", handle_metrics),
             ("GET", "/api/lxc/{name}/config", handle_config_get),
             ("PUT", "/api/lxc/{name}/config", handle_config_update),
             ("GET", "/api/lxc/{name}/snapshots", handle_snapshots),
@@ -4775,15 +4777,8 @@ def main():
                     response_data = json.dumps({"success": True, "data": {"first_run": is_first}}).encode()
                     status = "200 OK"
                 elif api_path == "/api/stats" and method == "GET":
-                    cons = list_containers()
-                    response_data = json.dumps({"success": True, "data": {
-                        "total": len(cons),
-                        "running": sum(1 for c in cons if c["state"] == "running"),
-                        "stopped": sum(1 for c in cons if c["state"] == "stopped"),
-                        "frozen": sum(1 for c in cons if c["state"] == "frozen"),
-                        "snapshots": 0, "backups": 0,
-                        "lxc_version": "", "lxc_path": LXC_PATH,
-                    }}).encode()
+                    rows = parse_container_states(run_lxc("ls", ["--fancy"], timeout=5))
+                    response_data = json.dumps({"success": True, "data": container_stats(rows)}).encode()
                     status = "200 OK"
                 elif api_path == "/api/interfaces" and method == "GET":
                     response_data = json.dumps({"success": True, "data": list_interfaces()}).encode()
@@ -4797,14 +4792,19 @@ def main():
                 elif api_path == "/api/zfs/pools" and method == "GET":
                     response_data = json.dumps({"success": True, "data": list_storage_volumes()}).encode()
                     status = "200 OK"
+                elif re.fullmatch(r"/api/lxc/[^/]+/metrics", api_path) and method == "GET":
+                    name = api_path.split("/")[-2]
+                    if not validate_container_name(name):
+                        sample, error, status = None, "容器名称格式无效", "400 Bad Request"
+                    else:
+                        sample, error = collect_container_metrics(name)
+                        status = "200 OK" if sample is not None else "404 Not Found"
+                    data = {"success": True, "data": sample} if sample is not None else {"success": False, "error": error}
+                    response_data = json.dumps(data).encode()
+                    headers.append(("Cache-Control", "no-store"))
                 elif re.match(r"/api/lxc/[^/]+$", api_path) and method == "GET":
                     name = api_path.split("/")[-1]
-                    cons = list_containers()
-                    found = None
-                    for c in cons:
-                        if c["name"] == name:
-                            found = c
-                            break
+                    found = get_container_summary(name) if validate_container_name(name) else None
                     if found:
                         response_data = json.dumps({"success": True, "data": found}).encode()
                     else:

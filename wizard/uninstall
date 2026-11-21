@@ -4,7 +4,18 @@
         "items": [
             {
                 "type": "tips",
-                "helpText": "确定要卸载 FnLxc 容器管理应用吗？容器数据与模板缓存会保留在原有目录，不会删除。"
+                "helpText": "所有选项都会清理应用设置和 AppData，并保留容器、镜像模板、快照和备份。清理 LXC 环境需要可验证的安装记录，以及无其他容器、软件包依赖。"
+            },
+            {
+                "type": "select",
+                "field": "wizard_uninstall_mode",
+                "label": "卸载方式",
+                "initValue": "keep_running",
+                "options": [
+                    {"label": "仅卸载管理器，容器继续运行", "value": "keep_running"},
+                    {"label": "仅卸载管理器，先停止本应用的容器", "value": "stop_managed"},
+                    {"label": "停止本应用的容器，并清理本应用安装的 LXC 环境", "value": "remove_environment"}
+                ]
             }
         ]
     }

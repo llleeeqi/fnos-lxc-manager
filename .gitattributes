@@ -1,0 +1,11 @@
+build*.sh text eol=lf
+cmd/* text eol=lf
+server/fnlxc_server text eol=lf
+templates/lxc-local text eol=lf
+wizard/* text eol=lf
+manifest text eol=lf
+.gitignore text eol=lf
+*.py text eol=lf
+*.js text eol=lf
+*.html text eol=lf
+*.css text eol=lf

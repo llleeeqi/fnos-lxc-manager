@@ -8,7 +8,7 @@
 # ── 路径自动检测（支持 appcenter / 手动部署 / 开发环境多重上下文） ──
 if [ -z "${TRIM_APPDEST}" ]; then
     # 尝试从各种常见路径推断
-    for candidate in /var/apps/fnlxc /usr/local/apps/@appcenter/fnlxc /workspace/fnlxc; do
+    for candidate in /var/apps/lxcmanager/target /usr/local/apps/@appcenter/lxcmanager; do
         if [ -d "${candidate}" ] && [ -f "${candidate}/server/fnlxc_server" ]; then
             export TRIM_APPDEST="${candidate}"
             break
@@ -16,7 +16,7 @@ if [ -z "${TRIM_APPDEST}" ]; then
     done
 fi
 # 兜底
-TRIM_APPDEST="${TRIM_APPDEST:-/var/apps/fnlxc}"
+TRIM_APPDEST="${TRIM_APPDEST:-/var/apps/lxcmanager/target}"
 
 [ -z "${TRIM_PKGVAR}" ] && TRIM_PKGVAR="${TRIM_APPDEST}/var"
 
@@ -42,6 +42,17 @@ check_process()
     ps -p "${pid}" > /dev/null 2>&1
 }
 
+# fnlxc.py is also used by other packages. Only signal this installation's process.
+python_pids()
+{
+    local pid server_dir
+    server_dir="$(realpath -m -- "${TRIM_APPDEST}/server")"
+    for pid in $(pgrep -f 'python.*fnlxc\.py' 2>/dev/null || true); do
+        [ "$(readlink -f -- "/proc/$pid/cwd" 2>/dev/null)" = "$server_dir" ] && printf '%s\n' "$pid"
+    done
+    return 0
+}
+
 # 查询状态（只输出到 stdout，不写日志文件，避免 fnOS 轮询刷屏）
 do_status()
 {
@@ -50,7 +61,7 @@ do_status()
         pid=$(cat "${PID_FILE}" 2>/dev/null)
         if check_process "${pid}"; then
             # PID 变动时才打印，避免 fnOS 轮询刷屏
-            local last_pid_file="/tmp/fnlxc_last_pid"
+            local last_pid_file="${TRIM_PKGVAR}/last_backend_pid"
             local last_pid=""
             [ -f "${last_pid_file}" ] && last_pid=$(cat "${last_pid_file}")
             if [ "${last_pid}" != "${pid}" ]; then
@@ -74,9 +85,9 @@ do_start()
 {
     # 启动前先清理旧进程
     local old_pids
-    old_pids=$(pgrep -f 'python.*fnlxc.py' 2>/dev/null || true)
+    old_pids=$(python_pids)
     if [ -n "${old_pids}" ]; then
-        pkill -f 'python.*fnlxc\.py' 2>/dev/null || true
+        kill -TERM $old_pids 2>/dev/null || true
         sleep 1
     fi
     rm -f "${SOCKET_PATH}" "${PID_FILE}"
@@ -109,7 +120,9 @@ do_start()
         export TRIM_APPDEST="${TRIM_APPDEST}"
         export TRIM_PKGVAR="${TRIM_PKGVAR}"
         cd "$(dirname "${PYTHON_SERVER}")" || exit 1
-        su -s /bin/bash lxc -c './fnlxc_server' 2>/dev/null || ./fnlxc_server
+        service_user=lxcmanager
+        if id -u lxc >/dev/null 2>&1; then service_user=lxc; fi
+        su -s /bin/bash "$service_user" -c './fnlxc_server' || ./fnlxc_server
     ) >> "${LOG_FILE}" 2>&1 &
 
     local pid=$!
@@ -163,15 +176,15 @@ do_stop()
 
     # 清理所有 fnlxc.py 孤儿进程（防止多实例残留）
     local orphans
-    orphans=$(pgrep -f 'python.*fnlxc.py' 2>/dev/null || true)
+    orphans=$(python_pids)
     if [ -n "${orphans}" ]; then
         log_msg "清理孤儿进程: ${orphans}"
-        pkill -f 'python.*fnlxc\.py' 2>/dev/null || true
+        kill -TERM $orphans 2>/dev/null || true
         sleep 1
         # 再次检查，没死的强制杀
-        orphans=$(pgrep -f 'python.*fnlxc.py' 2>/dev/null || true)
+        orphans=$(python_pids)
         if [ -n "${orphans}" ]; then
-            pkill -9 -f 'python.*fnlxc\.py' 2>/dev/null || true
+            kill -9 $orphans 2>/dev/null || true
         fi
     fi
 

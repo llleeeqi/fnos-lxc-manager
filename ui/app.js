@@ -10,8 +10,9 @@ let autoRefresh = null;
 let filterState = ''; // '' | 'running' | 'stopped' | 'frozen'
 
 // ═══════════ API ═══════════
-async function api(method, path, body) {
-  const opts = { method, headers: { 'Content-Type': 'application/json' } };
+async function api(method, path, body, signal) {
+  const opts = { method, headers: { 'Content-Type': 'application/json' }, signal };
+  if (method === 'GET') opts.cache = 'no-store';
   if (body) opts.body = JSON.stringify(body);
   const r = await fetch(path, opts);
   const d = await r.json();
@@ -28,7 +29,7 @@ function pollContainerIP(name) {
   const maxAttempts = 30; // 60s 超时
   const delay = 2000;
   function tick() {
-    lxc('/' + name + '/info').then(r => {
+    lxc('/' + encodeURIComponent(name)).then(r => {
       const info = r.data || {};
       const ipv4 = (info.ipv4 || []).filter(ip => ip !== '127.0.0.1');
       const ipv6 = info.ipv6 || [];
@@ -120,50 +121,75 @@ function stateClass(s) { return { running: 'running', stopped: 'stopped', frozen
 function fmtDate(d) { if (!d) return '-'; try { return new Date(d).toLocaleString('zh-CN'); } catch(e) { return d; } }
 
 // ═══════════ Tab Navigation ═══════════
+
 function switchTab(name) {
-  document.querySelectorAll('.tab-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === name));
-  document.querySelectorAll('.tab-content').forEach(c => c.classList.toggle('active', c.id === `tab-${name}`));
+  closeContainerMenu();
+  const active = name === 'create' ? 'containers' : name;
+  document.querySelectorAll('.tab-btn').forEach(button => {
+    const current = button.dataset.tab === active;
+    button.classList.toggle('active', current);
+    if (current) button.setAttribute('aria-current', 'page');
+    else button.removeAttribute('aria-current');
+  });
+  document.querySelectorAll('.tab-content').forEach(tab => tab.classList.toggle('active', tab.id === `tab-${name}`));
+  document.querySelector('.main-content').scrollTop = 0;
+  restartContainerMetrics();
   if (name === 'containers') loadContainers();
   else if (name === 'dashboard') loadDashboard();
   else if (name === 'templates') { showProxmoxTemplates(); showCachedTemplates(); }
   else if (name === 'create') { refreshCreateSelects(); refreshLocalTemplateSelect(); }
   else if (name === 'settings') loadSettings();
   else if (name === 'logs') loadLogs();
-  // Sync filter tab active state when navigating via tab bar
-  if (name === 'containers') {
-    document.querySelectorAll('.filter-tab').forEach(b =>
-      b.classList.toggle('active', b.dataset.filter === filterState));
-  }
 }
 
 // ═══════════ DASHBOARD ═══════════
+let dashboardGeneration = 0;
 async function loadDashboard() {
   const grid = document.getElementById('dashboard-grid');
+  const generation = ++dashboardGeneration;
+  const cpus = sys('/cpus').catch(() => null);
+  const ifaces = sys('/interfaces').catch(() => null);
   try {
-    const [stats, cpus, ifaces] = await Promise.all([
-      sys('/stats'), sys('/cpus'), sys('/interfaces')
-    ]);
-    const d = stats.data, cpu = cpus.data;
+    const { data: d } = await sys('/stats');
+    if (generation !== dashboardGeneration) return;
+    const lxcAvailable = Boolean(d.lxc_version);
     grid.innerHTML = `
-      <div class="stat-card clickable" onclick="gotoContainers('')"><div class="stat-value">${d.total}</div><div class="stat-label">总容器数</div></div>
-      <div class="stat-card stat-running clickable" onclick="gotoContainers('running')"><div class="stat-value">${d.running}</div><div class="stat-label">运行中</div></div>
-      <div class="stat-card stat-stopped clickable" onclick="gotoContainers('stopped')"><div class="stat-value">${d.stopped}</div><div class="stat-label">已停止</div></div>
-      <div class="stat-card stat-frozen clickable" onclick="gotoContainers('frozen')"><div class="stat-value">${d.frozen}</div><div class="stat-label">已冻结</div></div>
-      <div class="stat-card stat-snap"><div class="stat-value">${d.snapshots}</div><div class="stat-label">快照数</div></div>
-      <div class="stat-card stat-backup"><div class="stat-value">${d.backups}</div><div class="stat-label">备份数</div></div>
-      <div class="info-card info-card-wide">
-        <h4>系统信息</h4>
-        <table class="info-table">
-          <tr><td>LXC 版本</td><td>${d.lxc_version || '-'}</td></tr>
-          <tr><td>容器路径</td><td>${d.lxc_path || '-'}</td></tr>
-          <tr><td>CPU 核心</td><td>${cpu.count} (${cpu.cores} 核, ${cpu.threads_per_core}/核)</td></tr>
-          <tr><td>网络接口</td><td>${renderIfaceSummary(ifaces.data)}</td></tr>
-        </table>
-      </div>`;
-    document.getElementById('header-stats').textContent = `${d.running}/${d.total} 运行`;
-  } catch(e) {
-    grid.innerHTML = `<div class="empty-state"><p>加载失败: ${esc(e.message)}</p></div>`;
+      <section class="overview-card overview-status ${lxcAvailable ? 'is-ready' : ''}">
+        <span class="overview-emblem">${iconMarkup('container')}</span>
+        <p class="card-caption">LXC 管理服务</p>
+        <h3>${lxcAvailable ? '服务在线' : '未读取到 LXC 版本'}</h3>
+        <div class="overview-counts">
+          <button type="button" onclick="gotoContainers('')"><strong>${d.total}</strong>全部容器</button>
+          <button type="button" onclick="gotoContainers('running')"><strong>${d.running}</strong>运行中</button>
+          <button type="button" onclick="gotoContainers('stopped')"><strong>${d.stopped}</strong>已停止</button>
+          <button type="button" onclick="gotoContainers('frozen')"><strong>${d.frozen}</strong>已冻结</button>
+        </div>
+      </section>
+      <section class="overview-card overview-system">
+        <div class="section-heading"><h3>系统信息</h3><button class="icon-btn" title="打开设置" aria-label="打开设置" onclick="switchTab('settings')">${iconMarkup('settings')}</button></div>
+        <dl class="overview-meta">
+          <div><dt>容器存储</dt><dd title="${escAttr(esc(d.lxc_path || ''))}">${esc(d.lxc_path || '—')}</dd></div>
+          <div><dt>LXC 版本</dt><dd>${esc(d.lxc_version || '—')}</dd></div>
+          <div><dt>CPU</dt><dd id="overview-cpus">—</dd></div>
+          <div><dt>网络接口</dt><dd id="overview-interfaces">—</dd></div>
+          <div><dt>数据保护</dt><dd>${d.snapshots} 个快照 · ${d.backups} 份备份</dd></div>
+        </dl>
+      </section>`;
+    document.getElementById('header-stats').textContent = `${d.running} / ${d.total} 运行`;
+    cpus.then(r => {
+      if (r?.data && generation === dashboardGeneration) document.getElementById('overview-cpus').textContent = `${r.data.cores} 核 · ${r.data.count} 线程`;
+    });
+    ifaces.then(r => {
+      if (r?.data && generation === dashboardGeneration) document.getElementById('overview-interfaces').innerHTML = renderIfaceSummary(r.data);
+    });
+  } catch (e) {
+    if (generation !== dashboardGeneration) return;
+    grid.innerHTML = `<div class="empty-state"><h3>无法读取 LXC 状态</h3><p>${esc(e.message)}</p></div>`;
   }
+}
+
+function iconMarkup(name) {
+  return `<svg class="ui-icon" aria-hidden="true"><use href="#i-${name}"/></svg>`;
 }
 
 /**
@@ -175,168 +201,350 @@ function updateHeaderStats(cons) {
 }
 
 // ═══════════ CONTAINER LIST ═══════════
-async function loadContainers() {
-  const grid = document.getElementById('container-grid');
-  const empty = document.getElementById('empty-containers');
-  const badge = document.getElementById('container-count-badge');
+let containerRequest = null, containerListLoaded = false;
+
+async function loadContainers(silent = false) {
+  if (silent && containerRequest) return;
+  containerRequest?.abort();
+  const request = new AbortController();
+  containerRequest = request;
+  const button = document.getElementById('refresh-containers-btn');
   const loading = document.getElementById('loading-containers');
-  if (loading) loading.style.display = '';
-  grid.innerHTML = '';
-  empty.style.display = 'none';
+  button.disabled = true;
+  if (!containerListLoaded && !silent) {
+    loading.style.display = '';
+    document.getElementById('empty-containers').hidden = true;
+  }
   try {
-    const r = await lxc('/list');
-    containers = r.data || [];
-    badge.textContent = containers.length;
-    // 更新 header 统计
-    updateHeaderStats(containers);
-    if (loading) loading.style.display = 'none';
-    renderContainers();
-  } catch(e) {
-    if (loading) loading.style.display = 'none';
-    toast('加载容器列表失败: ' + e.message, 'error');
-    renderContainers();
+    const r = await api('GET', `${API}/list`, undefined, request.signal);
+    if (request !== containerRequest) return;
+    const data = r.data || [];
+    const changed = !containerListLoaded || containers.length !== data.length || data.some((c, i) => {
+      const old = containers[i];
+      return old.name !== c.name || old.state !== c.state || old.webui_url !== c.webui_url ||
+        old.backend_type !== c.backend_type || String(old.ipv4) !== String(c.ipv4) || String(old.ipv6) !== String(c.ipv6);
+    });
+    containers = data;
+    containerListLoaded = true;
+    const names = new Set(data.map(c => c.name));
+    for (const name of selected) if (!names.has(name)) selected.delete(name);
+    if (changed) renderContainers();
+    else updateContainerCards();
+    const count = document.getElementById('container-count-badge');
+    count.textContent = data.length;
+    count.hidden = data.length === 0;
+    updateHeaderStats(data);
+    syncMetricsContainers();
+    return true;
+  } catch (e) {
+    if (request === containerRequest && !silent && e.name !== 'AbortError') {
+      toast('加载容器列表失败: ' + e.message, 'error');
+    }
+  } finally {
+    if (request === containerRequest) {
+      containerRequest = null;
+      button.disabled = false;
+      loading.style.display = 'none';
+    }
   }
 }
 
-async function refreshContainers() {
-  // 自动刷新：不清空 DOM，不闪，只更新网络/cpu 数据
+async function refreshContainerPage() {
+  if (await loadContainers()) toast('容器列表已刷新', 'success');
+}
+
+// ═══════════ Live performance ═══════════
+
+const METRICS_INTERVAL = 1000;
+const METRICS_WINDOW = 60000;
+const METRIC_CHARTS = [
+  { title: 'CPU 使用率', format: n => n.toFixed(1) + '%', max: 100, lines: [['cpu', '当前']] },
+  { title: '内存用量', format: fmtBytes, min: 1024**2, lines: [['memory', '当前']] },
+  { title: '网络实时状态', format: fmtRate, min: 1024, wide: true, lines: [['tx', '↑ 上传'], ['rx', '↓ 下载']] },
+  { title: '存储读写', format: fmtRate, min: 1024, wide: true, lines: [['read', '读取'], ['write', '写入']] }
+];
+let metricsTimer = null, metricsRequest = null, metricsPrevious = null, metricsSamples = [];
+
+function activeMetricsPanel() {
+  if (document.hidden || document.getElementById('terminal-modal').classList.contains('active')) return null;
+  if (detailOpen) return document.getElementById('detail-metrics');
+  const panel = document.getElementById('container-metrics');
+  return !panel.hidden && document.getElementById('tab-dashboard').classList.contains('active') ? panel : null;
+}
+
+function toggleContainerMetrics() {
+  const panel = document.getElementById('container-metrics');
+  const button = document.getElementById('metrics-toggle');
+  panel.hidden = !panel.hidden;
+  button.setAttribute('aria-expanded', String(!panel.hidden));
+  button.querySelector('span').textContent = panel.hidden ? '开启监控' : '关闭监控';
+  restartContainerMetrics();
+  if (!panel.hidden && !containerListLoaded) loadContainers(true);
+}
+
+function syncMetricsContainers() {
+  const select = document.getElementById('metrics-container');
+  const previous = select.value;
+  if (containers.length === select.options.length && containers.every((c, i) => c.name === select.options[i].value)) {
+    if (!previous && activeMetricsPanel()?.id === 'container-metrics') restartContainerMetrics();
+    return;
+  }
+  select.replaceChildren(...containers.map(c => new Option(c.name, c.name)));
+  select.value = containers.some(c => c.name === previous) ? previous :
+    (containers.find(c => c.state === 'running') || containers[0])?.name || '';
+  if (activeMetricsPanel()?.id === 'container-metrics' && previous !== select.value) restartContainerMetrics();
+}
+
+function stopContainerMetrics() {
+  clearTimeout(metricsTimer);
+  metricsRequest?.abort();
+  metricsRequest = metricsPrevious = null;
+  metricsSamples = [];
+}
+
+function restartContainerMetrics() {
+  stopContainerMetrics();
+  const panel = activeMetricsPanel();
+  if (!panel) return;
+  const name = panel.id === 'detail-metrics' ? currentContainer : document.getElementById('metrics-container').value;
+  panel.querySelector('.metrics-status').textContent = name ? '正在采样…' :
+    (containerListLoaded ? '暂无可监控的容器' : '正在读取容器…');
+  renderMetricCharts(panel);
+  if (name) sampleContainerMetrics(panel, name);
+}
+
+async function sampleContainerMetrics(panel, name) {
+  if (activeMetricsPanel() !== panel) return;
+  const request = new AbortController();
+  const started = performance.now();
+  metricsRequest = request;
+  const status = panel.querySelector('.metrics-status');
   try {
-    const r = await lxc('/list');
-    const newData = r.data || [];
-    // 合并新数据到现有容器列表（保持前端选中状态）
-    const selectedNames = new Set(selected);
-    containers = newData.map(nc => {
-      const existing = containers.find(c => c.name === nc.name);
-      if (existing) {
-        // 保留选中状态
-        return { ...nc, _selected: selected.has(nc.name) };
-      }
-      return { ...nc, _selected: false };
-    });
-    // 恢复选中
-    containers.forEach(c => {
-      if (c._selected) selected.add(c.name);
-      else selected.delete(c.name);
-      delete c._selected;
-    });
-    // 增量更新 DOM：只更新速率和 CPU 字段，不重建整个卡片
-    updateContainerCards();
-    document.getElementById('container-count-badge').textContent = containers.length;
-    updateHeaderStats(containers);
-  } catch(e) {
-    // 自动刷新失败静默，不打扰用户
+    const { data } = await api('GET', `${API}/${encodeURIComponent(name)}/metrics`, undefined, request.signal);
+    if (request !== metricsRequest || activeMetricsPanel() !== panel) return;
+    const previous = metricsPrevious;
+    const elapsed = data.sampled_at - previous?.sampled_at;
+    function rate(key) {
+      if (!data.pid || previous?.pid !== data.pid || elapsed <= 0 || elapsed > 3 ||
+          !Number.isFinite(data[key]) || !Number.isFinite(previous?.[key]) || data[key] < previous[key]) return null;
+      return (data[key] - previous[key]) / elapsed;
+    }
+    const cpu = rate('cpu_usec');
+    const time = Date.now();
+    metricsSamples.push({ time, cpu: cpu === null ? null : Math.min(100, cpu / (data.cpu_cores || 1) / 10000),
+      memory: data.memory, rx: rate('rx'), tx: rate('tx'), read: rate('read'), write: rate('write') });
+    metricsSamples = metricsSamples.filter(point => point.time >= time - METRICS_WINDOW).slice(-61);
+    metricsPrevious = data;
+    status.textContent = ['running', 'frozen'].includes(data.state)
+      ? `实时 · ${new Date(time).toLocaleTimeString('zh-CN', { hour12: false })} 更新`
+      : '容器未运行，等待启动';
+    if (panel.id === 'detail-metrics' && detailContainer?.state !== data.state) updateDetailSummary({ ...detailContainer, state: data.state });
+    renderMetricCharts(panel);
+  } catch (e) {
+    if (request !== metricsRequest) return;
+    metricsPrevious = null;
+    status.textContent = '采样失败，正在重试';
+  } finally {
+    if (request === metricsRequest && activeMetricsPanel() === panel) {
+      metricsTimer = setTimeout(() => sampleContainerMetrics(panel, name), Math.max(0, METRICS_INTERVAL - (performance.now() - started)));
+    }
   }
 }
+
+function renderMetricCharts(panel) {
+  const latest = metricsSamples.at(-1);
+  const end = latest?.time ?? Date.now();
+  const range = Math.min(METRICS_WINDOW, Math.max(10000, Math.ceil((end - (metricsSamples[0]?.time ?? end)) / 10000) * 10000));
+  const formatValue = (value, format) => {
+    if (!Number.isFinite(value)) return '—';
+    if (value === 0 && format === fmtRate) return '0 B/s';
+    if (value === 0 && format === fmtBytes) return '0 B';
+    return format(value);
+  };
+  panel.querySelector('.metrics-grid').innerHTML = METRIC_CHARTS.map(chart => {
+    const max = chart.max || Math.max(chart.min, ...metricsSamples.flatMap(p => chart.lines.map(([key]) => p[key] || 0)));
+    const legends = chart.lines.map(([key, label], i) =>
+      `<span class="metric-tone-${i}"><i></i>${label} <strong>${formatValue(latest?.[key], chart.format)}</strong></span>`).join('');
+    const traces = chart.lines.map(([key], i) => {
+      const segments = [];
+      let points = [], previousTime = null;
+      for (const sample of metricsSamples) {
+        if (!Number.isFinite(sample[key]) || (previousTime !== null && sample.time - previousTime > 3000)) {
+          if (points.length) segments.push(points);
+          points = [];
+        }
+        if (Number.isFinite(sample[key])) {
+          const x = 318 - ((end - sample.time) / range) * 316;
+          const y = 72 - (sample[key] / max) * 68;
+          points.push([x.toFixed(1), y.toFixed(1)]);
+        }
+        previousTime = sample.time;
+      }
+      if (points.length) segments.push(points);
+      return segments.map(path => {
+        const first = path[0], last = path.at(-1);
+        if (path.length === 1) return `<circle cx="${first[0]}" cy="${first[1]}" r="1.35" class="metric-tone-${i} metric-fill"/>`;
+        const coords = path.map(p => p.join(',')).join(' ');
+        return `<polygon points="${first[0]},72 ${coords} ${last[0]},72" class="metric-tone-${i} metric-area"/>
+          <polyline points="${coords}" class="metric-tone-${i} metric-line"/>`;
+      }).join('');
+    }).join('');
+    return `<div class="metric-card ${chart.wide ? 'metric-wide' : ''}">
+      <div class="metric-head"><h4>${chart.title}</h4><div class="metric-legend">${legends}</div></div>
+      <div class="metric-plot"><span class="metric-y"><span>${chart.format(max)}</span><span>${chart.format(max / 2)}</span><span>0</span></span>
+        <svg viewBox="0 0 320 77" preserveAspectRatio="none" aria-hidden="true">
+          <path d="M2 4H318 M2 38H318 M2 72H318 M2 4V72" class="metric-guide"/>${traces}
+        </svg>
+      </div>
+      <div class="metric-axis"><span>${range / 1000} 秒前</span><span>现在</span></div>
+    </div>`;
+  }).join('');
+}
+
+document.addEventListener('visibilitychange', restartContainerMetrics);
 
 function updateContainerCards() {
-  // 增量更新卡片内的实时数据字段，不重建整个 DOM
-  containers.forEach(c => {
-    const card = document.querySelector(`.container-card[data-name="${escAttr(c.name)}"]`);
-    if (!card) return;
-    const rx = c.network_rx_rate > 0 ? fmtRate(c.network_rx_rate) : '-';
-    const tx = c.network_tx_rate > 0 ? fmtRate(c.network_tx_rate) : '-';
-    const cpu = c.cpu_usage > 0 ? c.cpu_usage.toFixed(1) + '%' : '0%';
-    const mem = c.memory_used > 0 ? fmtBytes(c.memory_used) : '-';
-    const disk = c.disk_used > 0 ? fmtDisk(c.disk_used) : '-';
-    card.querySelectorAll('.rate').forEach(el => {
-      if (el.closest('.meta-item').querySelector('.meta-label').textContent.includes('↓')) el.textContent = rx;
-      else el.textContent = tx;
-    });
-    const chipRow = card.querySelector('.meta-row.bottom');
-    if (chipRow) {
-      chipRow.innerHTML = `
-        <span class="meta-chip">CPU ${cpu}</span>
-        <span class="meta-chip">内存 ${mem}</span>
-        <span class="meta-chip">磁盘 ${disk}</span>
-        <span class="meta-chip chip-zfs">${c.backend_type === 'dir' ? 'DIR' : 'btrfs'}</span>
-        <span class="meta-chip">快照 ${c.snapshots || 0}</span>
-        <span class="meta-chip">备份 ${c.backups || 0}</span>`;
+  const byName = new Map(containers.map(c => [c.name, c]));
+  document.querySelectorAll('.container-card').forEach(card => {
+    const c = byName.get(card.dataset.name);
+    if (!c) return;
+    for (const [key, value] of Object.entries(containerLabels(c))) {
+      const cell = card.querySelector(`[data-value="${key}"]`);
+      if (cell && cell.textContent !== value) cell.textContent = value;
     }
   });
 }
 
 function escAttr(s) { return s.replace(/"/g, '&quot;'); }
-
 function filterContainers() { renderContainers(); }
-
 function setFilter(state) {
   filterState = state;
-  document.querySelectorAll('.filter-tab').forEach(b =>
-    b.classList.toggle('active', b.dataset.filter === state));
+  document.querySelectorAll('.filter-tab').forEach(button => {
+    const current = button.dataset.filter === state;
+    button.classList.toggle('active', current);
+    button.setAttribute('aria-pressed', String(current));
+  });
   renderContainers();
 }
-
 function gotoContainers(state) { setFilter(state); switchTab('containers'); }
 
+function containerLabels(c) {
+  return {
+    cpu: Number(c.cpu_usage || 0).toFixed(1) + '%',
+    memory: fmtBytes(c.memory_used),
+    disk: fmtDisk(c.disk_used),
+    tx: c.network_tx_rate > 0 ? fmtRate(c.network_tx_rate) : '0 B/s',
+    rx: c.network_rx_rate > 0 ? fmtRate(c.network_rx_rate) : '0 B/s'
+  };
+}
+
+function containerGlyph(state) {
+  return `<span class="container-glyph ${stateClass(state)}">${iconMarkup('container')}<i aria-hidden="true"></i></span>`;
+}
+
+function containerActions(c) {
+  const key = jsEscape(c.name);
+  const running = c.state === 'running';
+  const power = running ? ['stop', '停止', 'power'] : c.state === 'frozen' ? ['unfreeze', '解冻', 'play'] : ['start', '启动', 'power'];
+  let link = '';
+  if (c.webui_url) {
+    try {
+      const url = new URL(c.webui_url);
+      if (['http:', 'https:'].includes(url.protocol)) {
+        link = `<a href="${escAttr(esc(url.href))}" target="_blank" rel="noopener noreferrer" class="icon-btn" title="打开 Web 界面" aria-label="打开 Web 界面">${iconMarkup('link')}</a>`;
+      }
+    } catch (_) {}
+  }
+  return `${link}
+    <button type="button" class="icon-btn" title="${power[1]}" aria-label="${power[1]} ${esc(c.name)}" onclick="act('${key}','${power[0]}')">${iconMarkup(power[2])}</button>
+    <button type="button" class="icon-btn container-more" aria-expanded="false" title="更多操作" aria-label="${esc(c.name)} 的更多操作" onclick="openContainerMenu(this,'${key}')">${iconMarkup('more')}</button>`;
+}
+
+let menuTrigger = null;
+function closeContainerMenu(restoreFocus = false) {
+  const menu = document.getElementById('container-actions-menu');
+  if (!menu || !menuTrigger) return;
+  menu.hidden = true;
+  menuTrigger.setAttribute('aria-expanded', 'false');
+  if (restoreFocus) menuTrigger.focus();
+  menuTrigger = null;
+}
+
+function openContainerMenu(trigger, name) {
+  const wasOpen = trigger === menuTrigger;
+  closeContainerMenu();
+  if (wasOpen) return;
+  const container = containers.find(c => c.name === name) ||
+    (detailOpen && name === currentContainer ? detailContainer : null);
+  if (!container) return;
+  const menu = document.getElementById('container-actions-menu');
+  const actions = [
+    ['overview', 'container', '查看详情'], ['monitor', 'monitor', '信息监控'],
+    ['settings', 'settings', '容器设置'], ['snapshots', 'images', '快照'], ['backups', 'log', '备份'],
+  ];
+  if (container.state === 'running') actions.push(['restart', 'refresh', '重启'], ['freeze', 'pause', '冻结'], ['terminal', 'terminal', '终端']);
+  if (container.state !== 'running') actions.push(['delete', 'trash', '删除']);
+  menu.innerHTML = actions.map(([action, icon, label]) =>
+    `<button type="button" data-action="${action}" class="${action === 'delete' ? 'menu-danger' : ''}">${iconMarkup(icon)}${label}</button>`).join('');
+  menu.onclick = e => {
+    const action = e.target.closest('button')?.dataset.action;
+    if (!action) return;
+    closeContainerMenu(true);
+    if (action === 'terminal') openTerminal(name);
+    else if (action === 'delete') delContainer(name);
+    else if (action === 'restart' || action === 'freeze') act(name, action);
+    else if (detailOpen && currentContainer === name) showDetailTab(action === 'overview' ? 'info' : action);
+    else openDetail(name, action === 'overview' ? 'info' : action);
+  };
+  menuTrigger = trigger;
+  trigger.setAttribute('aria-expanded', 'true');
+  const box = trigger.getBoundingClientRect();
+  menu.hidden = false;
+  menu.style.left = `${Math.max(8, Math.min(box.right - menu.offsetWidth, window.innerWidth - menu.offsetWidth - 8))}px`;
+  const below = box.bottom + 6;
+  menu.style.top = `${below + menu.offsetHeight > window.innerHeight - 8 ? Math.max(8, box.top - 6 - menu.offsetHeight) : below}px`;
+  menu.querySelector('button')?.focus({ preventScroll: true });
+}
+
+document.addEventListener('pointerdown', e => {
+  if (menuTrigger && !menuTrigger.contains(e.target) && !document.getElementById('container-actions-menu').contains(e.target)) closeContainerMenu();
+});
+document.addEventListener('scroll', () => closeContainerMenu(), true);
+window.addEventListener('resize', () => closeContainerMenu());
+
 function renderContainers() {
+  closeContainerMenu();
   const grid = document.getElementById('container-grid');
   const empty = document.getElementById('empty-containers');
-  const q = (document.getElementById('search-containers').value || '').toLowerCase();
-  const filtered = containers.filter(c => {
-    const matchState = !filterState || c.state === filterState;
-    const matchName = c.name.toLowerCase().includes(q);
-    return matchState && matchName;
-  });
-  if (filtered.length === 0) {
-    grid.innerHTML = '';
-    empty.style.display = containers.length === 0 ? 'block' : 'none';
-    if (containers.length > 0) {
-      empty.querySelector('h3').textContent = '未找到匹配的容器';
-      empty.querySelector('p').textContent = `没有名称包含 "${esc(q)}" 的容器`;
-    }
-    return;
+  const q = (document.getElementById('search-containers').value || '').trim().toLowerCase();
+  const filtered = containers.filter(c => (!filterState || c.state === filterState) && c.name.toLowerCase().includes(q));
+  empty.hidden = Boolean(filtered.length) || !containerListLoaded;
+  if (!filtered.length && containerListLoaded) {
+    empty.querySelector('h3').textContent = containers.length ? '没有匹配的容器' : '暂无容器';
+    empty.querySelector('p').textContent = containers.length ? '试试其他关键词或筛选条件。' : '点击「添加容器」来创建第一个 LXC 容器。';
   }
-  empty.style.display = 'none';
+  document.getElementById('container-count').textContent = filtered.length === containers.length ?
+    `共 ${containers.length} 个容器` : `显示 ${filtered.length} / ${containers.length} 个容器`;
   grid.innerHTML = filtered.map(c => {
-    const rx = c.network_rx_rate > 0 ? fmtRate(c.network_rx_rate) : '-';
-    const tx = c.network_tx_rate > 0 ? fmtRate(c.network_tx_rate) : '-';
-    const ipv4 = c.ipv4 && c.ipv4.length ? c.ipv4.filter(ip => ip !== '127.0.0.1').join(', ') : '-';
-    const ipv6 = c.ipv6 && c.ipv6.length ? c.ipv6.join(', ') : '-';
-    const mem = c.memory_used > 0 ? fmtBytes(c.memory_used) : '-';
-    const disk = c.disk_used > 0 ? fmtDisk(c.disk_used) : '-';
-    const cpu = c.cpu_usage > 0 ? c.cpu_usage.toFixed(1) + '%' : '0%';
-    return `
-    <div class="container-card ${selected.has(c.name) ? 'selected' : ''}" data-name="${escAttr(c.name)}">
-      <div class="container-card-header">
-        <label class="checkbox-label">
-          <input type="checkbox" ${selected.has(c.name) ? 'checked' : ''} onchange="toggleSel('${esc(c.name)}')">
-        </label>
-        <span class="container-name" onclick="openDetail('${jsEscape(c.name)}')">${esc(c.name)}</span>
-        <span class="status-badge status-${c.state}">${fmtState(c.state)}</span>
-        <span class="backend-badge backend-zfs">${c.backend_type === 'dir' ? 'DIR' : 'btrfs'}</span>
-      </div>
-      ${c.description ? `<div class="container-desc">${esc(c.description)}</div>` : ''}
-      <div class="container-meta">
-        <div class="meta-row">
-          <div class="meta-item"><span class="meta-label">IPv4</span><span class="meta-value ipv4">${ipv4}</span></div>
-          <div class="meta-item right"><span class="meta-label">↓RX</span><span class="meta-value rate">${rx}</span></div>
-        </div>
-        <div class="meta-row">
-          <div class="meta-item"><span class="meta-label">IPv6</span><span class="meta-value ipv6">${ipv6}</span></div>
-          <div class="meta-item right"><span class="meta-label">↑TX</span><span class="meta-value rate">${tx}</span></div>
-        </div>
-        <div class="meta-row bottom">
-          <span class="meta-chip">CPU ${cpu}</span>
-          <span class="meta-chip">内存 ${mem}</span>
-          <span class="meta-chip">磁盘 ${disk}</span>
-          <span class="meta-chip chip-zfs">${c.backend_type === 'dir' ? 'DIR' : 'btrfs'}</span>
-          <span class="meta-chip">快照 ${c.snapshots || 0}</span>
-          <span class="meta-chip">备份 ${c.backups || 0}</span>
-        </div>
-      </div>
-      <div class="container-actions">
-        ${c.state === 'running' ? `
-          <button class="btn btn-sm btn-terminal" onclick="openTerminal('${jsEscape(c.name)}')" title="终端">⎇ 终端</button>
-          <button class="btn btn-sm btn-warning" onclick="act('${jsEscape(c.name)}','stop')">⏹ 停止</button>
-          <button class="btn btn-sm btn-secondary" onclick="act('${jsEscape(c.name)}','restart')">🔄 重启</button>
-          <button class="btn btn-sm btn-secondary" onclick="act('${jsEscape(c.name)}','freeze')">❄️ 冻结</button>` : c.state === 'frozen' ? `
-          <button class="btn btn-sm btn-success" onclick="act('${jsEscape(c.name)}','unfreeze')">▶ 解冻</button>
-          <button class="btn btn-sm btn-danger" onclick="delContainer('${jsEscape(c.name)}')">🗑 删除</button>` : `
-          <button class="btn btn-sm btn-success" onclick="act('${jsEscape(c.name)}','start')">▶ 启动</button>
-          <button class="btn btn-sm btn-danger" onclick="delContainer('${jsEscape(c.name)}')">🗑 删除</button>`}
-        <button class="btn btn-sm btn-ghost" onclick="openDetail('${jsEscape(c.name)}')" title="详情">ℹ️</button>
-      </div>
-    </div>`;
+    const labels = containerLabels(c);
+    const key = jsEscape(c.name);
+    const ip = (c.ipv4 || []).find(ip => ip !== '127.0.0.1') || (c.ipv6 || [])[0] || '';
+    return `<article class="container-card ${selected.has(c.name) ? 'selected' : ''}" data-name="${escAttr(esc(c.name))}">
+      <label class="row-check"><input type="checkbox" aria-label="选择 ${esc(c.name)}" ${selected.has(c.name) ? 'checked' : ''} onchange="toggleSel('${key}')"></label>
+      <button type="button" class="container-entry" onclick="openDetail('${key}')">
+        ${containerGlyph(c.state)}
+        <span class="row-content">
+          <span class="row-primary"><strong>${esc(c.name)}</strong><span class="row-state ${stateClass(c.state)}">${esc(fmtState(c.state))}</span></span>
+          <span class="row-metrics">
+            ${ip ? `<span class="row-address">${esc(ip)}</span>` : ''}
+            <span>内存 <b data-value="memory">${labels.memory}</b></span><span>CPU <b data-value="cpu">${labels.cpu}</b></span>
+            <span>磁盘 <b data-value="disk">${labels.disk}</b></span>
+            ${c.state === 'running' ? `<span><b class="rate-up">↑</b> <b data-value="tx">${labels.tx}</b></span><span><b class="rate-down">↓</b> <b data-value="rx">${labels.rx}</b></span>` : ''}
+          </span>
+        </span>
+      </button>
+      <div class="row-actions">${containerActions(c)}</div>
+    </article>`;
   }).join('');
   updateBatchUI();
 }
@@ -373,7 +581,13 @@ async function act(name, action, silent = false) {
   try {
     await lxc(`/${encodeURIComponent(name)}/${action}`, 'POST');
     if (!silent) toast(`${action} ${name} 成功`, 'success');
-    loadContainers();
+    if (silent) return;
+    const refreshed = await loadContainers();
+    if (refreshed && detailOpen && name === currentContainer) {
+      const c = containers.find(row => row.name === name);
+      if (c) updateDetailSummary(c);
+      if (activeDetailTab === 'info') showDetailTab('info');
+    }
   } catch(e) { if (!silent) toast(`${action} 失败: ${e.message}`, 'error'); }
 }
 async function delContainer(name, silent = false) {
@@ -463,12 +677,52 @@ function onMigratePoolChange() {
 
 let termInstance = null, termSocket = null, terminalName = '';
 
-function openTerminal(name) {
+let terminalLibraries;
+function loadTerminalLibraries() {
+  if (terminalLibraries) return terminalLibraries;
+  const base = 'https://cdn.jsdelivr.net/npm/';
+  function script(path) {
+    return new Promise((resolve, reject) => {
+      const element = document.createElement('script');
+      const stop = setTimeout(() => { element.remove(); reject(new Error('加载超时')); }, 7000);
+      element.src = base + path;
+      element.onload = () => { clearTimeout(stop); resolve(); };
+      element.onerror = () => { clearTimeout(stop); element.remove(); reject(new Error('加载失败')); };
+      document.head.append(element);
+    });
+  }
+  const style = document.createElement('link');
+  style.rel = 'stylesheet';
+  style.href = base + 'xterm@5.3.0/css/xterm.min.css';
+  document.head.append(style);
+  terminalLibraries = (window.Terminal ? Promise.resolve() : script('xterm@5.3.0/lib/xterm.min.js'))
+    .then(() => window.FitAddon ? undefined : script('xterm-addon-fit@0.8.0/lib/xterm-addon-fit.min.js'))
+    .catch(error => { terminalLibraries = null; style.remove(); throw error; });
+  return terminalLibraries;
+}
+
+async function openTerminal(name) {
+  const terminalPanel = document.getElementById('terminal-modal');
   terminalName = name;
   document.getElementById('terminal-title').textContent = '终端: ' + name;
-  document.getElementById('terminal-modal').classList.add('active');
+  terminalPanel.classList.add('active');
+  stopContainerMetrics();
   document.getElementById('webshell-output').textContent = '';
   switchTermMode('pty');
+  try {
+    const loading = document.getElementById('terminal-loading');
+    loading.hidden = false;
+    await loadTerminalLibraries();
+    loading.hidden = true;
+  } catch (_) {
+    document.getElementById('terminal-loading').hidden = true;
+    if (terminalName === name) {
+      switchTermMode('webshell');
+      toast('交互终端加载失败，已切换到命令模式。', 'error');
+    }
+    return;
+  }
+  if (terminalName !== name || !terminalPanel.classList.contains('active')) return;
 
   // 初始化 xterm
   if (!termInstance) {
@@ -560,6 +814,7 @@ function openTerminal(name) {
 }
 
 function closeTerminal() {
+  if (!terminalName) return;
   if (termSocket) {
     termSocket.close();
     termSocket = null;
@@ -568,6 +823,7 @@ function closeTerminal() {
   terminalName = '';
   // Reset to PTY mode for next open
   currentTermMode = 'pty';
+  restartContainerMetrics();
 }
 
 let currentTermMode = 'pty';
@@ -616,31 +872,43 @@ async function execCommand() {
 }
 
 // ═══════════ CONTAINER DETAIL MODAL ═══════════
-let detailOpen = false;
 
-function openDetail(name) {
+let detailOpen = false, detailContainer = null, detailFocus = null, activeDetailTab = 'info';
+const DETAIL_SETTINGS = [
+  ['meta', '常规'], ['limits', '资源限制'], ['network', '网络'], ['config', '配置文件'], ['snapshots', '快照'], ['backups', '备份']
+];
+
+function openDetail(name, tab = 'info') {
+  if (!detailOpen) detailFocus = document.activeElement;
   currentContainer = name;
   detailOpen = true;
-  const content = document.getElementById('modal-content');
-  content.innerHTML = `
-    <div class="modal-header">
-      <h3 id="modal-title">容器: ${esc(name)}</h3>
-      <span id="modal-status-badge" class="container-status running"><span class="status-dot"></span>运行中</span>
-      <button class="modal-close" onclick="closeModal()">✕</button>
+  detailContainer = null;
+  document.getElementById('modal-content').innerHTML = `
+    <div class="detail-header"><h3 id="modal-title">详情</h3>
+      <button type="button" class="icon-btn detail-close" onclick="closeModal()" title="关闭详情" aria-label="关闭详情">${iconMarkup('close')}</button>
     </div>
-    <div class="detail-tabs">
-      <button class="detail-tab active" onclick="showDetailTab('info')">信息</button>
-      <button class="detail-tab" onclick="showDetailTab('meta')">元数据</button>
-      <button class="detail-tab" onclick="showDetailTab('config')">配置</button>
-      <button class="detail-tab" onclick="showDetailTab('snapshots')">快照</button>
-      <button class="detail-tab" onclick="showDetailTab('backups')">备份</button>
-      <button class="detail-tab" onclick="showDetailTab('network')">网络</button>
-      <button class="detail-tab" onclick="showDetailTab('limits')">资源</button>
+    <div class="detail-summary" id="detail-summary"></div>
+    <div class="detail-tabs" role="tablist" aria-label="容器详情">
+      <button type="button" role="tab" data-detail="info" class="detail-tab" onclick="showDetailTab('info')">信息概览</button>
+      <button type="button" role="tab" data-detail="monitor" class="detail-tab" onclick="showDetailTab('monitor')">信息监控</button>
+      <button type="button" role="tab" data-detail="settings" class="detail-tab" onclick="showDetailTab('meta')">设置</button>
     </div>
-    <div id="modal-body" class="modal-body"></div>
-  `;
+    <div class="detail-subnav" id="detail-subnav" hidden>${DETAIL_SETTINGS.map(([id, text]) =>
+      `<button type="button" data-section="${id}" onclick="showDetailTab('${id}')">${text}</button>`).join('')}</div>
+    <div id="modal-body" class="modal-body" role="tabpanel"></div>`;
+  updateDetailSummary(containers.find(c => c.name === name) || { name, state: 'unknown' });
   document.getElementById('container-modal').classList.add('active');
-  showDetailTab('info');
+  showDetailTab(tab);
+  document.querySelector('.detail-close').focus({ preventScroll: true });
+}
+
+function updateDetailSummary(c) {
+  const summary = document.getElementById('detail-summary');
+  if (!detailOpen || !summary) return;
+  detailContainer = { ...detailContainer, ...c, name: currentContainer };
+  summary.innerHTML = `${containerGlyph(detailContainer.state)}
+    <div class="detail-summary-label"><strong>${esc(currentContainer)}</strong><small>${esc(fmtState(detailContainer.state) || '状态未知')}</small></div>
+    <div class="row-actions">${containerActions(detailContainer)}</div>`;
 }
 
 // 容器创建/恢复完成后轮询直到拿到 IPv4，再刷新列表显示
@@ -654,7 +922,7 @@ async function _pollContainerIp(name, attempt = 0) {
     return;
   }
   try {
-    const r = await lxc('/' + name);
+    const r = await lxc('/' + encodeURIComponent(name));
     const c = r.data;
     // 找到了该容器且有 IPv4
     if (c && c.ipv4 && c.ipv4.length > 0) {
@@ -667,73 +935,73 @@ async function _pollContainerIp(name, attempt = 0) {
   setTimeout(() => _pollContainerIp(name, attempt + 1), INTERVAL);
 }
 
+
 async function showDetailTab(tab) {
-  document.querySelectorAll('.detail-tab').forEach(b => b.classList.toggle('active', b.textContent.includes(
-    { info: '信息', meta: '元数据', config: '配置', snapshots: '快照', backups: '备份', network: '网络', limits: '资源' }[tab])));
-  const body = document.getElementById('modal-body');
-  body.innerHTML = '<div class="loading-state"><div class="spinner"></div><p>加载中...</p></div>';
+  const current = document.getElementById('modal-body');
+  if (!detailOpen || !current) return;
+  const section = tab === 'settings' ? 'meta' : tab;
+  activeDetailTab = section;
+  const top = section === 'info' || section === 'monitor' ? section : 'settings';
+  document.querySelectorAll('.detail-tab').forEach(button => {
+    const isCurrent = button.dataset.detail === top;
+    button.classList.toggle('active', isCurrent);
+    button.setAttribute('aria-selected', String(isCurrent));
+  });
+  const nav = document.getElementById('detail-subnav');
+  nav.hidden = top !== 'settings';
+  nav.querySelectorAll('button').forEach(button => button.classList.toggle('active', button.dataset.section === section));
+  const panel = current.cloneNode(false);
+  current.replaceWith(panel);
+  if (section === 'monitor') {
+    panel.innerHTML = '<section class="metrics-panel" id="detail-metrics"><div class="metrics-toolbar"><p class="metrics-status">等待采样</p></div><div class="metrics-grid"></div></section>';
+    restartContainerMetrics();
+    return;
+  }
+  stopContainerMetrics();
+  panel.innerHTML = '<div class="loading-state"><div class="spinner"></div><p>正在加载…</p></div>';
   try {
-    switch(tab) {
-      case 'info': await renderDetailInfo(body); break;
-      case 'meta': await renderDetailMeta(body); break;
-      case 'config': await renderDetailConfig(body); break;
-      case 'snapshots': await renderDetailSnapshots(body); break;
-      case 'backups': await renderDetailBackups(body); break;
-      case 'network': await renderDetailNetwork(body); break;
-      case 'limits': await renderDetailLimits(body); break;
-      default: body.innerHTML = '<p style="padding:20px;color:var(--text-dim);">未知标签</p>';
+    switch (section) {
+      case 'info': await renderDetailInfo(panel); break;
+      case 'meta': await renderDetailMeta(panel); break;
+      case 'config': await renderDetailConfig(panel); break;
+      case 'snapshots': await renderDetailSnapshots(panel); break;
+      case 'backups': await renderDetailBackups(panel); break;
+      case 'network': await renderDetailNetwork(panel); break;
+      case 'limits': await renderDetailLimits(panel); break;
     }
-  } catch(e) {
-    body.innerHTML = `<div class="empty-state"><p>加载失败: ${esc(e.message)}</p></div>`;
+  } catch (e) {
+    panel.innerHTML = `<div class="empty-state"><h3>加载失败</h3><p>${esc(e.message)}</p></div>`;
   }
 }
 
-async function renderDetailInfo(body) {
-  const r = await lxc(`/${encodeURIComponent(currentContainer)}/info`);
-  const c = r.data;
-  document.getElementById('modal-status-badge').className = `container-status ${stateClass(c.state)}`;
-  document.getElementById('modal-status-badge').innerHTML = `<span class="status-dot"></span>${fmtState(c.state)}`;
-  body.innerHTML = `
-    <div class="detail-section">
-      <table class="detail-table">
-        <tr><td>状态</td><td><span class="container-status ${stateClass(c.state)}"><span class="status-dot"></span>${fmtState(c.state)}</span></td></tr>
-        <tr><td>PID</td><td>${c.pid || '-'}</td></tr>
-        <tr><td>存储后端</td><td><span class="backend-badge backend-zfs">${c.backend_type === 'dir' ? 'DIR' : 'btrfs'}</span>${c.zfs_dataset ? ` · <code>${esc(c.zfs_dataset)}</code>` : ''}</td></tr>
-        <tr><td>权限模式</td><td>${c.privileged
-          ? '<span class="badge">特权</span> <span style="color:var(--text-dim);font-size:12px">容器内 root = 宿主 root</span>'
-          : '<span class="badge" style="background:#2ea043">无特权</span> <span style="color:var(--text-dim);font-size:12px">容器 uid 映射到宿主 100000 起</span>'}</td></tr>
-        <tr><td>IP 地址</td><td>${c.ip && c.ip.length ? c.ip.join(', ') : '-'}</td></tr>
-        <tr><td>系统</td><td>${c.os || '-'} ${c.release || ''}</td></tr>
-        <tr><td>架构</td><td>${c.arch || '-'}</td></tr>
-        <tr><td>自启动</td><td>${c.autostart ? '✅ 是' : '❌ 否'}</td></tr>
-        <tr><td>描述</td><td>${c.description || '-'}</td></tr>
-      </table>
-    </div>
-    <div class="detail-section">
-      <h4>资源使用</h4>
-      <div class="resource-bars">
-        <div class="resource-bar-item"><span class="rb-label">内存</span><span class="rb-val">${fmtBytes(c.memory_used)} / ${fmtBytes(c.memory_limit)}</span></div>
-        <div class="resource-bar-item"><span class="rb-label">CPU</span><span class="rb-val">${c.cpu_usage > 0 ? c.cpu_usage.toFixed(1) + '%' : '0%'}</span></div>
-        <div class="resource-bar-item"><span class="rb-label">进程</span><span class="rb-val">${c.processes || '-'}</span></div>
-        <div class="resource-bar-item"><span class="rb-label">快照</span><span class="rb-val">${c.snapshots || 0}</span></div>
-        <div class="resource-bar-item"><span class="rb-label">网络 RX</span><span class="rb-val">${fmtBytes(c.network_rx)}</span></div>
-        <div class="resource-bar-item"><span class="rb-label">网络 TX</span><span class="rb-val">${fmtBytes(c.network_tx)}</span></div>
-      </div>
-    </div>
-    <div class="detail-section">
-      <h4>操作</h4>
-      <div class="action-group">
-        ${c.state !== 'running' ? `<button class="btn btn-success" onclick="act('${jsEscape(currentContainer)}','start');showDetailTab('info')">▶ 启动</button>` : ''}
-        ${c.state === 'running' ? `<button class="btn btn-warning" onclick="act('${jsEscape(currentContainer)}','stop');showDetailTab('info')">⏹ 停止</button>` : ''}
-        <button class="btn btn-secondary" onclick="act('${jsEscape(currentContainer)}','restart');showDetailTab('info')">🔄 重启</button>
-        ${c.state === 'running' ? `<button class="btn btn-secondary" onclick="act('${jsEscape(currentContainer)}','freeze');showDetailTab('info')">❄️ 冻结</button>` : ''}
-        <button class="btn btn-danger" onclick="delContainer('${jsEscape(currentContainer)}')">🗑 删除</button>
-        <button class="btn btn-secondary" onclick="showDetailTab('snapshots')">📸 快照</button>
-        <button class="btn btn-secondary" onclick="showDetailTab('backups')">💾 备份</button>
-        <button class="btn btn-secondary" onclick="showDetailTab('network')">🌐 网络</button>
-        <button class="btn btn-secondary" onclick="openTerminal('${jsEscape(currentContainer)}')">⎇ 终端</button>
-      </div>
-    </div>`;
+function detailFields(fields) {
+  return `<dl class="detail-field-grid">${fields.map(([label, value]) => `<div><dt>${label}</dt><dd>${esc(value ?? '—')}</dd></div>`).join('')}</dl>`;
+}
+
+async function renderDetailInfo(panel) {
+  const name = currentContainer;
+  const { data: c } = await lxc(`/${encodeURIComponent(name)}/info`);
+  if (!panel.isConnected || name !== currentContainer || !detailOpen) return;
+  updateDetailSummary(c);
+  const created = /^\d+$/.test(c.created_at || '') ? fmtDate(Number(c.created_at) * 1000) : c.created_at || '—';
+  panel.innerHTML = `
+    <section class="detail-block">
+      <h4>基本信息</h4>
+      ${detailFields([
+        ['容器名称', name], ['操作系统', [c.os, c.release].filter(Boolean).join(' ') || '—'],
+        ['权限模式', c.privileged ? '特权' : '无特权'], ['自动启动', c.autostart ? '开启' : '关闭'],
+        ['架构', c.arch || '—'], ['运行时长', c.uptime || '—'], ['创建时间', created], ['PID', c.pid || '—']
+      ])}
+      ${c.description ? `<p class="detail-description">${esc(c.description)}</p>` : ''}
+    </section>
+    <section class="detail-block">
+      <h4>网络与存储</h4>
+      ${detailFields([
+        ['IPv4 地址', (c.ipv4 || []).join(' · ') || '—'], ['IPv6 地址', (c.ipv6 || []).join(' · ') || '—'],
+        ['磁盘占用', fmtDisk(c.disk_used)], ['存储后端', c.backend_type === 'btrfs' ? 'btrfs' : '目录'],
+        ['快照', String(c.snapshots || 0)], ['备份', String(c.backups || 0)]
+      ])}
+    </section>`;
 }
 
 async function renderDetailMeta(body) {
@@ -1322,9 +1590,16 @@ async function deleteBackup(file) {
 }
 
 function closeModal() {
+  if (!detailOpen) return;
+  closeContainerMenu();
   document.getElementById('container-modal').classList.remove('active');
+  document.getElementById('modal-content').replaceChildren();
   detailOpen = false;
   currentContainer = '';
+  detailContainer = null;
+  if (detailFocus?.isConnected) detailFocus.focus({ preventScroll: true });
+  detailFocus = null;
+  restartContainerMetrics();
 }
 
 // ═══════════ CREATE CONTAINER ═══════════
@@ -1777,7 +2052,7 @@ function refreshAll() {
   const active = document.querySelector('.tab-content.active');
   if (active) {
     const id = active.id;
-    if (id === 'tab-containers') loadContainers();
+    if (id === 'tab-containers') return refreshContainerPage();
     else if (id === 'tab-dashboard') loadDashboard();
     else if (id === 'tab-templates') { loadProxmoxTemplates(); loadCachedTemplates(); }
     else if (id === 'tab-settings') loadSettings();
@@ -2049,7 +2324,7 @@ function startAutoRefresh() {
         (terminal && terminal.classList.contains('active')) ||
         detailOpen) return;
     const active = document.querySelector('.tab-content.active');
-    if (active && active.id === 'tab-containers') refreshContainers();
+    if (!document.hidden && active && active.id === 'tab-containers') loadContainers(true);
   }, 15000);
 }
 
@@ -2066,20 +2341,21 @@ document.addEventListener('DOMContentLoaded', async () => {
     // If first-run check fails, proceed normally
     console.warn('First-run check failed:', e);
   }
-  // 拉取 FnLxc 版本号并显示
-  try {
-    const r = await sys('/version');
-    const ver = r.data || r.version || '3.0.2';
-    document.getElementById('app-version').textContent = 'v' + ver;
-  } catch(e) {
-    console.warn('获取版本号失败:', e);
-  }
+  sys('/version').then(r => {
+    const version = r.data || r.version;
+    if (version) document.getElementById('app-version').textContent = 'v' + version;
+  }).catch(() => {});
 
   loadDashboard();
   startAutoRefresh();
 });
 document.addEventListener('keydown', e => {
-  if (e.key === 'Escape') { closeModal(); closeConfirm(); closePrompt(); closeTerminal(); }
+  if (e.key !== 'Escape') return;
+  if (menuTrigger) closeContainerMenu(true);
+  else if (document.getElementById('prompt-modal').classList.contains('active')) closePrompt();
+  else if (document.getElementById('confirm-modal').classList.contains('active')) closeConfirm();
+  else if (document.getElementById('terminal-modal').classList.contains('active')) closeTerminal();
+  else closeModal();
 });
 
 // ═══════════ LOGS ═══════════

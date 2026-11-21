@@ -1,0 +1,296 @@
+"""Install/uninstall helpers. Run as root only from the fnOS lifecycle hooks."""
+
+import concurrent.futures
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+
+
+REQUESTED = ("lxc", "lxc-templates", "lxcfs", "python3-aiohttp")
+PACKAGE = re.compile(r"[a-z0-9][a-z0-9+.-]*(?::[a-z0-9-]+)?\Z")
+CONTAINER = re.compile(r"[A-Za-z0-9][-A-Za-z0-9_.]*\Z")
+SYSTEM_TEMPLATE = Path("/usr/share/lxc/templates/lxc-download")
+LEDGER_NAME = "host-packages.json"
+DEFAULT_LXC_PATH = Path("/vol1/1000/lxc")
+APP_PATH = Path("/var/apps/lxcmanager")
+
+
+def run(*args, timeout=20):
+    env = {**os.environ, "LC_ALL": "C", "DEBIAN_FRONTEND": "noninteractive"}
+    result = subprocess.run(args, env=env, text=True, encoding="utf-8", errors="replace",
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
+    if result.returncode != 0:
+        raise RuntimeError(f"{args[0]} 失败：{result.stderr.strip() or result.stdout.strip()}")
+    return result.stdout
+
+
+def package_db():
+    rows = run("dpkg-query", "-W", "-f=${binary:Package}\t${db:Status-Status}\t${Version}\n")
+    return {name: (status, version) for name, status, version in (line.split("\t") for line in rows.splitlines())}
+
+
+def plan_actions(plan, verbs):
+    rows = (line.split() for line in plan.splitlines())
+    return {fields[1] for fields in rows
+            if len(fields) >= 2 and fields[0] in verbs and PACKAGE.fullmatch(fields[1])}
+
+
+def manual_packages():
+    return set(run("apt-mark", "showmanual").split())
+
+
+def matches_package(name, packages):
+    return name in packages or name.split(":", 1)[0] in packages
+
+
+def package_names(names, resources):
+    """APT may omit a native-architecture suffix that dpkg includes."""
+    canonical = set()
+    for name in names:
+        if name in resources:
+            canonical.add(name)
+        else:
+            candidates = [key for key in resources
+                          if key.split(":", 1)[0] == name.split(":", 1)[0]
+                          and (":" not in name or ":" not in key)]
+            canonical.add(candidates[0] if len(candidates) == 1 else name)
+    return canonical
+
+
+def write_ledger(path, owned):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, encoding="utf-8", delete=False) as f:
+        json.dump({"version": 1, "packages": owned}, f)
+        temp = Path(f.name)
+    try:
+        # A previously recorded install is the authority even if the hook is rerun.
+        os.link(temp, path)
+    except FileExistsError:
+        pass
+    finally:
+        temp.unlink()
+
+
+def install_packages(ledger):
+    before = package_db()
+    missing = [name for name in REQUESTED if before.get(name, ("", ""))[0] != "installed"]
+    if not missing:
+        write_ledger(ledger, {})
+        return
+    try:
+        run("apt-get", "-qq", "update", timeout=90)
+    except (RuntimeError, subprocess.TimeoutExpired) as exc:
+        print(f"无法刷新 APT 索引，将尝试使用现有索引：{exc}", file=sys.stderr)
+    options = ("--no-upgrade", "install", *missing)
+    plan = run("apt-get", "-s", *options, timeout=45)
+    if plan_actions(plan, {"Remv", "Purg"}):
+        raise RuntimeError("安装 LXC 会移除现有系统包，已取消。")
+    planned = plan_actions(plan, {"Inst"})
+    run("apt-get", "-y", *options, timeout=180)
+    after = package_db()
+    manual = manual_packages()
+    planned = package_names(planned, after)
+    owned = {name: {"package_version": version, "manual": matches_package(name, manual)}
+             for name, (status, version) in after.items()
+             if status == "installed" and name not in before and name in planned}
+    write_ledger(ledger, owned)
+
+
+def read_ledger(path):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, encoding="utf-8") as f:
+            info = os.fstat(f.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o077:
+                raise ValueError("invalid permissions")
+            ledger = json.load(f)
+        if ledger["version"] != 1 or not isinstance(ledger["packages"], dict):
+            raise ValueError("invalid ledger")
+        for name, record in ledger["packages"].items():
+            if (not PACKAGE.fullmatch(name) or not isinstance(record["package_version"], str)
+                    or not isinstance(record["manual"], bool)):
+                raise ValueError("invalid record")
+        return ledger["packages"]
+    except (OSError, TypeError, ValueError, KeyError):
+        raise RuntimeError("没有可验证的系统包安装记录。请选择仅卸载管理器，已有 LXC 环境会保留。") from None
+
+
+def check_config_files(package, protected_paths):
+    config = run("dpkg-query", "-W", "-f=${Conffiles}", package)
+    for line in config.splitlines():
+        match = re.search(r"^\s+(.+?)\s+([0-9a-f]{32})(?:\s|$)", line)
+        if not match:
+            continue
+        path, shipped_hash = match.groups()
+        source = Path(path)
+        try:
+            digest = hashlib.md5(source.read_bytes(), usedforsecurity=False).hexdigest()
+        except OSError:
+            digest = None
+        if digest != shipped_hash or source.is_symlink():
+            raise RuntimeError(f"{package} 的系统配置已被修改：{path}。请选择仅卸载管理器。")
+    modified = run("dpkg", "--verify", "--", package).strip()
+    if modified:
+        detail = modified.splitlines()[0]
+        raise RuntimeError(f"{package} 的文件已被修改或移除：{detail}。请选择仅卸载管理器。")
+    # A configured storage directory may sit inside a path owned by an APT package;
+    # normal uninstallation must never remove a packaged file from that directory.
+    for filename in run("dpkg-query", "-L", package).splitlines():
+        item = Path(filename)
+        if not item.is_absolute() or item.is_dir() and not item.is_symlink():
+            continue
+        if any(item.resolve().is_relative_to(storage) for storage in protected_paths):
+            raise RuntimeError(f"{package} 的文件位于保留的数据目录：{item}。请选择仅卸载管理器。")
+
+
+def removable_packages(ledger, protected_paths):
+    owned = read_ledger(ledger)
+    db = package_db()
+    manual = manual_packages()
+    present = set()
+    for name, record in owned.items():
+        status, version = db.get(name, ("", ""))
+        if status in ("", "not-installed"):
+            continue
+        if status not in ("installed", "config-files") or version != record["package_version"]:
+            raise RuntimeError(f"系统包 {name} 已变更，无法安全自动清理。请选择仅卸载管理器。")
+        if not record["manual"] and matches_package(name, manual):
+            raise RuntimeError(f"系统包 {name} 已被标为手动安装。请选择仅卸载管理器。")
+        check_config_files(name, protected_paths)
+        present.add(name)
+    if present:
+        plan = run("apt-get", "-s", "-o", "APT::Get::AutomaticRemove=false", "purge", "--", *sorted(present))
+        removals = package_names(plan_actions(plan, {"Remv", "Purg"}), db)
+        if removals != present or plan_actions(plan, {"Inst"}):
+            raise RuntimeError("APT 需要改动本应用安装记录之外的包。请选择仅卸载管理器。")
+    return sorted(present)
+
+
+def settings_paths():
+    conf = Path(os.environ.get("TRIM_PKGETC") or APP_PATH / "etc")
+    target = Path(os.environ.get("TRIM_APPDEST") or APP_PATH / "target")
+    values = {"lxc_path": DEFAULT_LXC_PATH, "backup_path": DEFAULT_LXC_PATH / "bak",
+              "cache_dir": DEFAULT_LXC_PATH / "template"}
+    for path in (conf / "fnlxc.cfg", target / "config" / "fnlxc.cfg"):
+        if path.is_file():
+            for line in path.read_text(encoding="utf-8").splitlines():
+                field, _, value = line.partition("=")
+                if field.strip() in values and value.strip():
+                    values[field.strip()] = Path(value.strip()).resolve()
+            break
+    return conf, values
+
+
+def container_inventory(managed_root):
+    configured = run("lxc-config", "lxc.lxcpath").strip().split(":")
+    roots = {Path(p).resolve() for p in configured if p.startswith("/")}
+    roots.add(managed_root.resolve())
+    containers = {}
+    for root in sorted(roots):
+        if not root.is_dir():
+            continue
+        names = set(run("lxc-ls", "-P", str(root), "--line").split())
+        active = set(run("lxc-ls", "-P", str(root), "--active", "--line").split())
+        for name in sorted(names | active):
+            if not CONTAINER.fullmatch(name):
+                raise RuntimeError(f"无法安全识别 LXC 容器名：{name}")
+            directory = (root / name).resolve()
+            if directory not in containers or name in active:
+                containers[directory] = (root, name, name in active)
+    return containers
+
+
+def stop_containers(containers):
+    def stop_one(row):
+        root, name, _ = row
+        run("lxc-stop", "-P", str(root), "-n", name, "--nokill", "-t", "10", timeout=15)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(stop_one, containers))
+
+
+def active_lxc_process():
+    # Catch standard LXC runtime processes even when a custom -P path hid a container
+    # from the inventory (e.g. a separate manual installation).
+    for path in Path("/proc").glob("[0-9]*/cgroup"):
+        try:
+            groups = path.read_text()
+        except OSError:
+            continue
+        if re.search(r"/lxc\.(?:payload|monitor)[./]", groups):
+            return True
+    return False
+
+
+def uninstall(mode, conf, storage):
+    if mode == "keep_running":
+        return
+    if mode not in ("stop_managed", "remove_environment"):
+        raise RuntimeError("无法识别卸载选项。")
+    managed_root = storage["lxc_path"].resolve()
+    remove = mode == "remove_environment"
+    packages = removable_packages(conf / LEDGER_NAME, storage.values()) if remove else []
+    if not shutil.which("lxc-ls"):
+        if packages:
+            raise RuntimeError("无法检查容器状态；请选择仅卸载管理器。")
+        return
+    inventory = container_inventory(managed_root)
+    managed = {d: row for d, row in inventory.items() if d.is_relative_to(managed_root)}
+    if packages and inventory.keys() - managed.keys():
+        raise RuntimeError("发现不在本应用存储目录中的 LXC 容器；请选择仅卸载管理器。")
+    stop_containers(row for row in managed.values() if row[2])
+    if packages:
+        if any(row[2] for row in container_inventory(managed_root).values()) or active_lxc_process():
+            raise RuntimeError("宿主仍有 LXC 进程在运行；请选择仅卸载管理器。")
+        # Recheck just before the destructive step, after any graceful shutdown.
+        packages = removable_packages(conf / LEDGER_NAME, storage.values())
+        if packages:
+            # Unlike apt-get, dpkg cannot expand this exact list to remove
+            # additional packages if dependencies change after the simulation.
+            run("dpkg", "--purge", "--", *packages, timeout=120)
+            print("已清理本应用安装的 LXC 及依赖包。")
+
+
+def private_mirror_template(target):
+    if not SYSTEM_TEMPLATE.is_file():
+        return
+    content = SYSTEM_TEMPLATE.read_text(encoding="utf-8")
+    replacements = (
+        ('"https://${DOWNLOAD_SERVER}/$1"', '"https://${DOWNLOAD_SERVER}$1"'),
+        ('DOWNLOAD_INDEX_PATH="/meta/1.0/index-${DOWNLOAD_MODE}"', 'DOWNLOAD_INDEX_PATH="/lxc-images/meta/1.0/index-${DOWNLOAD_MODE}"'),
+        ('DOWNLOAD_URL="${f6}"', 'DOWNLOAD_URL="/lxc-images${f6}"'),
+    )
+    for old, new in replacements:
+        content = content.replace(old, new, 1)
+    destination = target / "templates" / "lxc-download-mirror"
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(mode="w", dir=destination.parent, encoding="utf-8", delete=False) as f:
+        f.write(content)
+        temp = Path(f.name)
+    try:
+        temp.chmod(0o755)
+        os.replace(temp, destination)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+if __name__ == "__main__":
+    try:
+        conf, storage = settings_paths()
+        if sys.argv[1] == "install":
+            install_packages(conf / LEDGER_NAME)
+            private_mirror_template(Path(os.environ["TRIM_APPDEST"]))
+        elif sys.argv[1] == "template":
+            private_mirror_template(Path(os.environ["TRIM_APPDEST"]))
+        elif sys.argv[1] == "uninstall":
+            uninstall(os.environ.get("wizard_uninstall_mode") or "keep_running", conf, storage)
+    except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
+        print(str(exc), file=sys.stderr)
+        sys.exit(1)

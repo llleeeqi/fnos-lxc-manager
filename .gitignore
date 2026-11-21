@@ -6,8 +6,10 @@ app.tgz
 dist/
 server/__pycache__/
 .tools/
+.venv-test/
 .build/
 .build-fnpack/
+.build-fpk.*/
 *.orig
 改造说明-btrfs.md
 app/
