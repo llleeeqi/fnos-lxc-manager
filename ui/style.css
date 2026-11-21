@@ -1332,10 +1332,6 @@ body { background: var(--shell); min-height: 0; }
 button:focus-visible, a:focus-visible, select:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
 #app { display: grid; grid-template-columns: 190px minmax(0, 1fr); gap: 10px; height: 100vh; height: 100dvh; padding: 10px 10px 10px 0; overflow: hidden; }
 .app-rail { min-height: 0; display: flex; flex-direction: column; gap: 15px; padding: 14px 9px 8px 12px; }
-.app-brand { display: flex; align-items: center; gap: 9px; min-height: 39px; padding: 0 4px; }
-.app-brand img { flex: 0 0 34px; border-radius: 9px; object-fit: contain; }
-.app-brand strong { display: block; font-size: 15px; line-height: 1.25; white-space: nowrap; }
-.app-brand .version { display: block; color: var(--text-muted); font-size: 10px; padding-top: 1px; }
 .app-rail .tab-nav { flex-direction: column; overflow: auto; gap: 5px; }
 .app-rail .tab-btn { width: 100%; min-height: 42px; border: 0; border-radius: 9px; padding: 8px 12px; font-size: 14px; color: var(--text-secondary); }
 .app-rail .tab-btn:hover { background: var(--hover); color: var(--text); }
@@ -1436,12 +1432,9 @@ button:focus-visible, a:focus-visible, select:focus-visible { outline: 2px solid
 .detail-summary-label { display: grid; line-height: 1.35; min-width: 0; flex: 1; }
 .detail-summary-label strong { font-size: 16px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .detail-summary-label small { color: var(--text-secondary); font-size: 12px; margin-top: 2px; }
-#container-modal .detail-tabs { position: static; padding: 0; gap: 20px; background: transparent; margin-top: 7px; border-bottom: 1px solid var(--border-light); flex-shrink: 0; }
-#container-modal .detail-tab { padding: 9px 2px 8px; color: var(--text-muted); font-size: 13px; }
+#container-modal .detail-tabs { position: static; padding: 0; flex-wrap: wrap; gap: 0 clamp(10px, 2vw, 20px); overflow: visible; background: transparent; margin-top: 7px; border-bottom: 1px solid var(--border-light); flex-shrink: 0; }
+#container-modal .detail-tab { padding: 9px 2px 8px; color: var(--text-muted); font-size: 13px; white-space: nowrap; }
 #container-modal .detail-tab.active { color: var(--text); font-weight: 650; }
-.detail-subnav { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; flex-shrink: 0; padding: 8px 0 0; }
-.detail-subnav button { border: 0; background: transparent; color: var(--text-secondary); font: inherit; font-size: 12px; border-radius: 6px; padding: 5px 8px; cursor: pointer; }
-.detail-subnav button.active, .detail-subnav button:hover { background: var(--primary-subtle); color: var(--primary); }
 #container-modal .modal-body { min-height: min(345px, 45dvh); overflow: auto; padding: 14px 0 17px; scrollbar-gutter: stable; }
 .detail-block { margin-bottom: 17px; }
 .detail-block h4 { font-size: 15px; margin-bottom: 6px; }
@@ -1456,7 +1449,6 @@ button:focus-visible, a:focus-visible, select:focus-visible { outline: 2px solid
 
 @media (max-width: 860px) {
   #app { grid-template-columns: 155px minmax(0, 1fr); }
-  .app-brand strong { font-size: 13px; }
   .app-rail { padding-left: 8px; padding-right: 4px; }
   .app-rail .tab-btn { padding-left: 8px; }
   .dashboard-grid { grid-template-columns: minmax(0, 1fr); }
@@ -1465,12 +1457,9 @@ button:focus-visible, a:focus-visible, select:focus-visible { outline: 2px solid
 @media (max-width: 600px) {
   #app { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); gap: 3px; padding: 0 6px 6px; }
   .app-rail { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px; padding: 6px 1px 3px; }
-  .app-brand { min-height: 30px; }
-  .app-brand img { width: 28px; height: 28px; flex-basis: 28px; }
-  .app-brand .version { display: inline-block; margin-left: 5px; padding-top: 0; }
-  .app-brand strong { display: inline-block; }
   .rail-footer { grid-column: 2; grid-row: 1; }
-  .app-rail .tab-nav { flex-direction: row; grid-column: 1 / -1; gap: 2px; }
+  .rail-status { display: none; }
+  .app-rail .tab-nav { flex-direction: row; grid-column: 1; grid-row: 1; gap: 2px; }
   .app-rail .tab-btn { width: auto; gap: 4px; min-height: 32px; padding: 5px 7px; font-size: 12px; }
   .app-rail .tab-btn .ui-icon { width: 15px; height: 15px; }
   .app-rail .tab-btn .badge { display: none; }

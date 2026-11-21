@@ -71,7 +71,7 @@ if "HOME" not in os.environ or not os.environ.get("HOME"):
     os.environ["HOME"] = "/vol1/1000/lxc"
 logger.info("HOME=%s", os.environ.get("HOME", "NOT SET"))
 
-APP_VERSION = "2.5.2"
+APP_VERSION = "2.5.3"
 # --- Paths ---
 APP_ROOT = os.path.normpath(os.environ.get("TRIM_APPDEST", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")))
 UI_DIR = os.path.join(APP_ROOT, "ui")

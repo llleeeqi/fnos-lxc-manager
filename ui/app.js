@@ -480,7 +480,7 @@ function openContainerMenu(trigger, name) {
   const menu = document.getElementById('container-actions-menu');
   const actions = [
     ['overview', 'container', '查看详情'], ['monitor', 'monitor', '信息监控'],
-    ['settings', 'settings', '容器设置'], ['snapshots', 'images', '快照'], ['backups', 'log', '备份'],
+    ['snapshots', 'images', '快照'], ['backups', 'log', '备份'],
   ];
   if (container.state === 'running') actions.push(['restart', 'refresh', '重启'], ['freeze', 'pause', '冻结'], ['terminal', 'terminal', '终端']);
   if (container.state !== 'running') actions.push(['delete', 'trash', '删除']);
@@ -874,7 +874,8 @@ async function execCommand() {
 // ═══════════ CONTAINER DETAIL MODAL ═══════════
 
 let detailOpen = false, detailContainer = null, detailFocus = null, activeDetailTab = 'info';
-const DETAIL_SETTINGS = [
+const DETAIL_TABS = [
+  ['info', '信息概览'], ['monitor', '信息监控'],
   ['meta', '常规'], ['limits', '资源限制'], ['network', '网络'], ['config', '配置文件'], ['snapshots', '快照'], ['backups', '备份']
 ];
 
@@ -888,18 +889,32 @@ function openDetail(name, tab = 'info') {
       <button type="button" class="icon-btn detail-close" onclick="closeModal()" title="关闭详情" aria-label="关闭详情">${iconMarkup('close')}</button>
     </div>
     <div class="detail-summary" id="detail-summary"></div>
-    <div class="detail-tabs" role="tablist" aria-label="容器详情">
-      <button type="button" role="tab" data-detail="info" class="detail-tab" onclick="showDetailTab('info')">信息概览</button>
-      <button type="button" role="tab" data-detail="monitor" class="detail-tab" onclick="showDetailTab('monitor')">信息监控</button>
-      <button type="button" role="tab" data-detail="settings" class="detail-tab" onclick="showDetailTab('meta')">设置</button>
+    <div class="detail-tabs" role="tablist" aria-label="容器详情" onkeydown="navigateDetailTabs(event)">
+      ${DETAIL_TABS.map(([id, text]) => `<button type="button" id="detail-tab-${id}" role="tab"
+        aria-controls="modal-body" data-detail="${id}" class="detail-tab" onclick="showDetailTab('${id}')">${text}</button>`).join('')}
     </div>
-    <div class="detail-subnav" id="detail-subnav" hidden>${DETAIL_SETTINGS.map(([id, text]) =>
-      `<button type="button" data-section="${id}" onclick="showDetailTab('${id}')">${text}</button>`).join('')}</div>
     <div id="modal-body" class="modal-body" role="tabpanel"></div>`;
   updateDetailSummary(containers.find(c => c.name === name) || { name, state: 'unknown' });
   document.getElementById('container-modal').classList.add('active');
   showDetailTab(tab);
   document.querySelector('.detail-close').focus({ preventScroll: true });
+}
+
+function navigateDetailTabs(event) {
+  const buttons = [...event.currentTarget.querySelectorAll('[role="tab"]')];
+  const current = buttons.indexOf(event.target);
+  if (current < 0) return;
+  let index;
+  switch (event.key) {
+    case 'ArrowLeft': index = (current - 1 + buttons.length) % buttons.length; break;
+    case 'ArrowRight': index = (current + 1) % buttons.length; break;
+    case 'Home': index = 0; break;
+    case 'End': index = buttons.length - 1; break;
+    default: return;
+  }
+  event.preventDefault();
+  buttons[index].focus();
+  showDetailTab(buttons[index].dataset.detail);
 }
 
 function updateDetailSummary(c) {
@@ -936,21 +951,18 @@ async function _pollContainerIp(name, attempt = 0) {
 }
 
 
-async function showDetailTab(tab) {
+async function showDetailTab(section) {
   const current = document.getElementById('modal-body');
   if (!detailOpen || !current) return;
-  const section = tab === 'settings' ? 'meta' : tab;
   activeDetailTab = section;
-  const top = section === 'info' || section === 'monitor' ? section : 'settings';
-  document.querySelectorAll('.detail-tab').forEach(button => {
-    const isCurrent = button.dataset.detail === top;
+  document.querySelectorAll('#container-modal .detail-tab').forEach(button => {
+    const isCurrent = button.dataset.detail === section;
     button.classList.toggle('active', isCurrent);
     button.setAttribute('aria-selected', String(isCurrent));
+    button.tabIndex = isCurrent ? 0 : -1;
   });
-  const nav = document.getElementById('detail-subnav');
-  nav.hidden = top !== 'settings';
-  nav.querySelectorAll('button').forEach(button => button.classList.toggle('active', button.dataset.section === section));
   const panel = current.cloneNode(false);
+  panel.setAttribute('aria-labelledby', 'detail-tab-' + section);
   current.replaceWith(panel);
   if (section === 'monitor') {
     panel.innerHTML = '<section class="metrics-panel" id="detail-metrics"><div class="metrics-toolbar"><p class="metrics-status">等待采样</p></div><div class="metrics-grid"></div></section>';
@@ -2341,11 +2353,6 @@ document.addEventListener('DOMContentLoaded', async () => {
     // If first-run check fails, proceed normally
     console.warn('First-run check failed:', e);
   }
-  sys('/version').then(r => {
-    const version = r.data || r.version;
-    if (version) document.getElementById('app-version').textContent = 'v' + version;
-  }).catch(() => {});
-
   loadDashboard();
   startAutoRefresh();
 });
