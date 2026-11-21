@@ -73,6 +73,8 @@ fnos-lxc/
 3. **从快照恢复**：从已有快照创建新容器
 4. **从备份恢复**：从 .tar.zst 备份恢复
 
+从本地 Proxmox 模板新建无特权容器时，LXC 会为容器生成独立的 AppArmor 配置。这可以避免旧的固定 profile 拦截 Debian 13 的 systemd 启动流程。升级应用不会改写已有容器配置。
+
 ### 模板页面
 - **系统模板**：从清华镜像源 `https://mirrors.tuna.tsinghua.edu.cn/lxc-images` 获取 lxc-download 支持的发行版列表
 - **版本选择**：选完发行版后弹出 Modal 显示所有 amd64 版本（build 号）

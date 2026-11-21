@@ -71,7 +71,7 @@ if "HOME" not in os.environ or not os.environ.get("HOME"):
     os.environ["HOME"] = "/vol1/1000/lxc"
 logger.info("HOME=%s", os.environ.get("HOME", "NOT SET"))
 
-APP_VERSION = "2.5.3"
+APP_VERSION = "2.5.4"
 # --- Paths ---
 APP_ROOT = os.path.normpath(os.environ.get("TRIM_APPDEST", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")))
 UI_DIR = os.path.join(APP_ROOT, "ui")
@@ -4106,11 +4106,13 @@ if HAS_AIOHTTP:
                     "lxc.start.delay = 2\n"
                     "lxc.tty.max = 1\n"
                     + (
-                        # 无特权容器：uid/gid 映射到宿主 100000 起，AppArmor 收紧，不放开设备
+                        # The legacy cgns profile can deny mounts used by modern systemd's
+                        # generator sandbox (lxc/lxc#4402). Keep AppArmor confinement via
+                        # LXC's per-container generated profile.
                         f"lxc.idmap = u 0 {_subid} 65536\n"
                         f"lxc.idmap = g 0 {_subid} 65536\n"
                         "lxc.mount.auto = proc:rw sys:ro cgroup:rw\n"
-                        "lxc.apparmor.profile = lxc-container-default-cgns\n"
+                        "lxc.apparmor.profile = generated\n"
                         if _unpriv else
                         # 特权容器：容器内 root = 宿主 root
                         "lxc.apparmor.profile = unconfined\n"
