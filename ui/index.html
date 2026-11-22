@@ -18,7 +18,7 @@
   }
 })();
 </script>
-<link rel="stylesheet" href="/app/lxcmanager/style.css?v=134">
+<link rel="stylesheet" href="/app/lxcmanager/style.css?v=135">
 <link rel="icon" href="/app/lxcmanager/assets/ICON-64.PNG" type="image/png">
 </head>
 <body>
@@ -40,6 +40,7 @@
   <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v5m4-5v5"/></symbol>
   <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></symbol>
   <symbol id="i-pause" viewBox="0 0 24 24"><path d="M9 6v12m6-12v12" stroke-width="3"/></symbol>
+  <symbol id="i-stop" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/></symbol>
   <symbol id="i-play" viewBox="0 0 24 24"><path d="m9 5 11 7-11 7V5Z"/></symbol>
 </svg>
 <div id="app">
@@ -363,25 +364,25 @@
         <div class="settings-section">
           <h3>存储</h3>
           <div class="settings-grid">
-            <div class="form-group span-2" id="stg-zfs-pool-group">
-              <label>存储卷（btrfs）</label>
+            <div class="form-group span-2 storage-pool-field" id="stg-zfs-pool-group">
+              <label for="stg-zfs-pool">存储卷（btrfs）</label>
               <select id="stg-zfs-pool">
                 <option value="">— 加载中…—</option>
               </select>
-              <div class="help-text">选择容器数据所在的 btrfs 存储卷；快照/克隆/备份依赖 btrfs 子卷</div>
+              <div class="help-text">选择后可预览目录。保存设置不会迁移原有容器或备份。</div>
             </div>
             <div class="form-group">
-              <label>LXC 容器路径</label>
-              <input type="text" id="stg-path" readonly style="color:var(--text-secondary);background:var(--bg-elevated);border:1px solid var(--border);cursor:default;">
+              <label for="stg-path">LXC 容器路径</label>
+              <input type="text" id="stg-path" readonly>
               <div class="help-text" id="stg-path-hint">基于存储池自动生成，不可修改</div>
             </div>
             <div class="form-group">
-              <label>备份路径</label>
-              <input type="text" id="stg-backup-path" placeholder="/vol1/1000/bak">
+              <label for="stg-backup-path">备份路径</label>
+              <input type="text" id="stg-backup-path" placeholder="/vol1/1000/lxc/bak">
             </div>
             <div class="form-group">
-              <label>本地模板路径</label>
-              <input type="text" id="stg-cache" placeholder="/vol1/1000/template">
+              <label for="stg-cache">本地模板路径</label>
+              <input type="text" id="stg-cache" placeholder="/vol1/1000/lxc/template">
               <div class="help-text">Proxmox 模板下载后存放的目录</div>
             </div>
           </div>
@@ -422,14 +423,15 @@
 <div id="container-modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title" onclick="if(event.target===this)closeModal()">
   <div class="modal-content" id="modal-content"></div>
 </div>
-<div id="confirm-modal" class="modal" onclick="if(event.target===this)closeConfirm()">
-  <div class="modal-content" style="max-width:420px;">
-    <div id="confirm-content">
-      <p id="confirm-message"></p>
-      <div class="form-actions" style="margin-top:16px;gap:8px;">
-        <button class="btn btn-secondary" onclick="closeConfirm()">取消</button>
-        <button id="confirm-btn" class="btn btn-danger" onclick="confirmAction()">确定</button>
-      </div>
+<div id="confirm-modal" class="modal panel-dialog" onclick="if(event.target===this)closeConfirm()">
+  <div class="modal-content" role="alertdialog" aria-modal="true" aria-labelledby="confirm-title" aria-describedby="confirm-message">
+    <div class="panel-dialog-body">
+      <h3 id="confirm-title">确认操作</h3>
+      <div id="confirm-message"></div>
+    </div>
+    <div class="panel-dialog-actions">
+      <button type="button" id="confirm-cancel" class="btn btn-secondary" onclick="closeConfirm()">取消</button>
+      <button type="button" id="confirm-btn" class="btn btn-danger" onclick="confirmAction()">确定</button>
     </div>
   </div>
 </div>
@@ -450,48 +452,41 @@
 <div id="toast-container" class="toast-container"></div>
 
 <!-- Setup Wizard Overlay -->
-<div id="setup-wizard" class="modal" style="z-index:2000;" onclick="if(event.target===this)return">
-  <div class="modal-content" style="max-width:560px;">
-    <div style="text-align:center;margin-bottom:16px;">
-      <img src="/app/lxcmanager/assets/ICON-64.PNG" alt="FnLxc" style="width:48px;height:48px;">
-      <h2 style="margin:8px 0 4px;">欢迎使用 FnLxc</h2>
-      <p style="color:var(--text-dim);font-size:14px;">首次使用，请先完成基础设置</p>
-    </div>
+<div id="setup-wizard" class="modal panel-dialog">
+  <div class="modal-content" role="dialog" aria-modal="true" aria-labelledby="setup-title">
     <form id="wizard-form" onsubmit="handleSaveWizardSettings(event)">
-      <div class="settings-section">
-        <h4>存储配置</h4>
+      <div class="panel-dialog-body">
+        <h2 id="setup-title">选择存储卷</h2>
+        <p class="setup-intro">首次使用，请选择存放容器、备份和镜像模板的存储卷。</p>
         <div class="settings-grid">
-          <div class="form-group span-2">
-            <label>存储卷（btrfs）</label>
-            <select id="wiz-zfs-pool" onchange="handleWizardPoolChange()">
+          <div class="form-group span-2 storage-pool-field">
+            <label for="wiz-zfs-pool">存储卷（btrfs）</label>
+            <select id="wiz-zfs-pool" required>
               <option value="">— 加载中…—</option>
             </select>
-            <div class="help-text">选择容器数据所在的 btrfs 存储卷；快照/克隆/备份依赖 btrfs 子卷</div>
+            <div class="help-text">快照、克隆和备份依赖 btrfs 子卷。</div>
           </div>
           <div class="form-group">
-            <label>LXC 容器路径</label>
-            <input type="text" id="wiz-path" placeholder="/vol1/1000/lxc" readonly style="color:var(--text-secondary);background:var(--bg-elevated);border:1px solid var(--border);cursor:default;">
-            <div class="help-text">基于存储池自动生成，不可修改</div>
+            <label for="wiz-path">LXC 容器路径</label>
+            <input type="text" id="wiz-path" placeholder="/vol1/1000/lxc" readonly>
           </div>
           <div class="form-group">
-            <label>备份路径</label>
-            <input type="text" id="wiz-backup-path" placeholder="/vol1/1000/bak">
+            <label for="wiz-backup-path">备份路径</label>
+            <input type="text" id="wiz-backup-path" placeholder="/vol1/1000/lxc/bak" required>
           </div>
-          <div class="form-group">
-            <label>本地模板路径</label>
-            <input type="text" id="wiz-cache" placeholder="/vol1/1000/template">
-            <div class="help-text">Proxmox 模板下载后存放的目录</div>
+          <div class="form-group span-2">
+            <label for="wiz-cache">本地模板路径</label>
+            <input type="text" id="wiz-cache" placeholder="/vol1/1000/lxc/template" required>
+          </div>
+          <div class="form-group span-2">
+            <label for="wiz-lxc-mirror">LXC 镜像源</label>
+            <input type="text" id="wiz-lxc-mirror" placeholder="https://mirrors.tuna.tsinghua.edu.cn/lxc-images">
           </div>
         </div>
       </div>
-      <div class="settings-section">
-        <h4>镜像源</h4>
-        <div class="form-group">
-          <label>LXC 镜像源</label>
-          <input type="text" id="wiz-lxc-mirror" placeholder="https://mirrors.tuna.tsinghua.edu.cn/lxc-images">
-        </div>
+      <div class="panel-dialog-actions">
+        <button type="submit" class="btn btn-primary" id="wiz-save-btn" disabled>保存并开始使用</button>
       </div>
-      <button type="submit" class="btn btn-primary btn-lg btn-block" id="wiz-save-btn">保存并开始使用</button>
     </form>
   </div>
 </div>
@@ -520,6 +515,6 @@
   </div>
 </div>
 
-<script src="/app/lxcmanager/app.js?v=134"></script>
+<script src="/app/lxcmanager/app.js?v=135"></script>
 </body>
 </html>

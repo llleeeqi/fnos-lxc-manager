@@ -5,7 +5,7 @@ let containers = [], templates = [], selected = new Set(), currentContainer = ''
 let proxmoxLoaded = false, proxmoxData = null;
 let cacheLoaded = false, cacheData = null;
 let activeCreateTab = 'local';
-let confirmCallback = null, promptCallback = null;
+let confirmCallback = null, confirmFocus = null, promptCallback = null;
 let autoRefresh = null;
 let filterState = ''; // '' | 'running' | 'stopped' | 'frozen'
 
@@ -70,14 +70,22 @@ function toast(msg, type = 'info') {
 }
 
 // ═══════════ Confirm / Prompt ═══════════
-function confirm(msg, cb) {
+function confirm(msg, cb, { title = '确认操作', action = '确定', danger = true } = {}) {
+  confirmFocus = document.activeElement;
+  document.getElementById('confirm-title').textContent = title;
   document.getElementById('confirm-message').textContent = msg;
-  document.getElementById('confirm-btn').textContent = '确定';
-  document.getElementById('confirm-btn').className = 'btn btn-danger';
+  document.getElementById('confirm-btn').textContent = action;
+  document.getElementById('confirm-btn').className = danger ? 'btn btn-danger' : 'btn btn-primary';
   confirmCallback = cb;
   document.getElementById('confirm-modal').classList.add('active');
+  document.getElementById('confirm-cancel').focus({ preventScroll: true });
 }
-function closeConfirm() { document.getElementById('confirm-modal').classList.remove('active'); confirmCallback = null; }
+function closeConfirm() {
+  document.getElementById('confirm-modal').classList.remove('active');
+  confirmCallback = null;
+  confirmFocus?.focus({ preventScroll: true });
+  confirmFocus = null;
+}
 function confirmAction() { const cb = confirmCallback; closeConfirm(); if (cb) cb(); }
 
 function promptInput(title, msg, placeholder, cb) {
@@ -456,7 +464,7 @@ function containerActions(c) {
     } catch (_) {}
   }
   return `${link}
-    <button type="button" class="icon-btn" title="${power[1]}" aria-label="${power[1]} ${esc(c.name)}" onclick="act('${key}','${power[0]}')">${iconMarkup(power[2])}</button>
+    <button type="button" class="icon-btn container-power is-${stateClass(c.state)}" title="${power[1]}" aria-label="${power[1]} ${esc(c.name)}" onclick="act('${key}','${power[0]}')">${iconMarkup(power[2])}</button>
     <button type="button" class="icon-btn container-more" aria-expanded="false" title="更多操作" aria-label="${esc(c.name)} 的更多操作" onclick="openContainerMenu(this,'${key}')">${iconMarkup('more')}</button>`;
 }
 
@@ -482,7 +490,7 @@ function openContainerMenu(trigger, name) {
     ['overview', 'container', '查看详情'], ['monitor', 'monitor', '信息监控'],
     ['snapshots', 'images', '快照'], ['backups', 'log', '备份'],
   ];
-  if (container.state === 'running') actions.push(['restart', 'refresh', '重启'], ['freeze', 'pause', '冻结'], ['terminal', 'terminal', '终端']);
+  if (container.state === 'running') actions.push(['restart', 'refresh', '重启'], ['freeze', 'pause', '冻结'], ['stop', 'stop', '停止'], ['terminal', 'terminal', '终端']);
   if (container.state !== 'running') actions.push(['delete', 'trash', '删除']);
   menu.innerHTML = actions.map(([action, icon, label]) =>
     `<button type="button" data-action="${action}" class="${action === 'delete' ? 'menu-danger' : ''}">${iconMarkup(icon)}${label}</button>`).join('');
@@ -492,7 +500,7 @@ function openContainerMenu(trigger, name) {
     closeContainerMenu(true);
     if (action === 'terminal') openTerminal(name);
     else if (action === 'delete') delContainer(name);
-    else if (action === 'restart' || action === 'freeze') act(name, action);
+    else if (['restart', 'freeze', 'stop'].includes(action)) act(name, action);
     else if (detailOpen && currentContainer === name) showDetailTab(action === 'overview' ? 'info' : action);
     else openDetail(name, action === 'overview' ? 'info' : action);
   };
@@ -571,10 +579,10 @@ async function batchStop() {
 }
 async function batchDelete() {
   const names = [...selected];
-  confirm(`确定要删除 ${names.length} 个容器吗？`, async () => {
+  confirm(`将删除选中的 ${names.length} 个容器及其容器文件。此操作无法撤销。`, async () => {
     for (const n of names) await delContainer(n, true);
     selected.clear(); loadContainers();
-  });
+  }, { title: '删除容器', action: '删除' });
 }
 
 async function act(name, action, silent = false) {
@@ -592,13 +600,13 @@ async function act(name, action, silent = false) {
 }
 async function delContainer(name, silent = false) {
   if (!silent) {
-    confirm(`确定要删除容器 ${name} 吗？`, async () => {
+    confirm(`将删除容器「${name}」及其容器文件。此操作无法撤销。`, async () => {
       try {
         await lxc(`/${encodeURIComponent(name)}?force=true`, 'DELETE');
         toast(`${name} 已删除`, 'success');
         closeModal(); loadContainers();
       } catch(e) { toast(`删除失败: ${e.message}`, 'error'); }
-    });
+    }, { title: '删除容器', action: '删除' });
     return;
   }
   try { await lxc(`/${encodeURIComponent(name)}?force=true`, 'DELETE'); }
@@ -1892,19 +1900,12 @@ async function loadSettings() {
     try { const r = await sys('/interfaces'); ifacesData = r.data || []; } catch(e) { console.warn('加载网卡列表失败:', e); }
     try { const r = await sys('/zfs/pools'); zfsPoolsData = r.data || []; } catch(e) { console.warn('加载存储卷列表失败:', e); }
 
-    document.getElementById('stg-path').value = s.lxc_path || s.default_path || '';
     document.getElementById('stg-lxc-mirror').value = s.lxc_mirror || 'https://images.linuxcontainers.org';
-    document.getElementById('stg-backup-path').value = s.backup_path || '';
-    document.getElementById('stg-cache').value = s.cache_dir || '';
     document.getElementById('stg-backup-keep').value = s.backup_keep || 7;
     document.getElementById('stg-backup-compression').value = s.backup_compression || 6;
     document.getElementById('stg-backup-threads').value = s.backup_threads || 4;
     document.getElementById('stg-backup-snapshot').checked = s.backup_use_snapshot === 'true';
-    // 存储卷下拉
-    updateZfsPoolUI('zfs', s.zfs_pool, zfsPoolsData);
-    // 记住当前 pool，用于检测用户是否手动改过路径
-    window._prevZfsPool = s.zfs_pool;
-    window._zfsPoolsCache = zfsPoolsData;
+    configureStoragePicker('stg', zfsPoolsData, s);
     document.getElementById('settings-loading').style.display = 'none';
     document.getElementById('settings-form').style.display = 'block';
   } catch(e) {
@@ -1912,47 +1913,45 @@ async function loadSettings() {
   }
 }
 
-function updateZfsPoolUI(backendType, currentPool, pools) {
-  const sel = document.getElementById('stg-zfs-pool');
-  if (backendType === 'zfs' || backendType === 'btrfs') {
-    sel.innerHTML = pools.map(p =>
-      `<option value="${esc(p.name)}" data-mp="${esc(p.mountpoint || '/')}"${p.name === currentPool ? ' selected' : ''}>${esc(p.mountpoint)} (${esc(p.name)}, ${esc(p.size)})</option>`
-    ).join('');
-    if (sel.options.length === 0) sel.innerHTML = '<option value="">未检测到 btrfs 卷</option>';
-  } else {
-    sel.innerHTML = '<option value="">不使用 btrfs 子卷（纯目录，无快照）</option>';
-  }
+function defaultStoragePaths(mountpoint) {
+  const lxc_path = mountpoint.replace(/\/+$/, '') + '/1000/lxc';
+  return { lxc_path, backup_path: lxc_path + '/bak', cache_dir: lxc_path + '/template' };
 }
 
-// 当用户切换存储卷时，自动填充容器路径
-document.getElementById('stg-zfs-pool').addEventListener('change', function() {
-  const sel = this;
-  const opts = sel.options;
-  const selected = opts[sel.selectedIndex];
-  if (!selected || !selected.value) return;
-  const mp = selected.getAttribute('data-mp') || '/';
-  // 自动填充三个路径（仅当字段为空或与上一个 pool 的推导值一致时）
-  const prev = window._prevZfsPool;
-  const prevSel = Array.from(opts).find(o => o.value === prev);
-  const prevMp = prevSel ? (prevSel.getAttribute('data-mp') || '/') : null;
-  const pathInput = document.getElementById('stg-path');
-  const bakInput = document.getElementById('stg-backup-path');
-  const cacheInput = document.getElementById('stg-cache');
-  // 只有用户未手动修改过，才自动填充
-  if (!prevMp || prev === '' || pathInput.value === '' ||
-      pathInput.value.startsWith(prevMp + '/')) {
-    pathInput.value = mp + '/1000/lxc';
-  }
-  if (!prevMp || bakInput.value === '' ||
-      bakInput.value.startsWith(prevMp + '/')) {
-    bakInput.value = mp + '/1000/lxc/bak';
-  }
-  if (!prevMp || cacheInput.value === '' ||
-      cacheInput.value.startsWith(prevMp + '/')) {
-    cacheInput.value = mp + '/1000/lxc/template';
-  }
-  window._prevZfsPool = sel.value;
-});
+function configureStoragePicker(prefix, pools, saved = {}) {
+  const sel = document.getElementById(prefix + '-zfs-pool');
+  const fields = {
+    lxc_path: document.getElementById(prefix + '-path'),
+    backup_path: document.getElementById(prefix + '-backup-path'),
+    cache_dir: document.getElementById(prefix + '-cache'),
+  };
+  const wizardSave = prefix === 'wiz' ? document.getElementById('wiz-save-btn') : null;
+  const volumes = new Map(pools.map(p => [p.name, p]));
+  const drafts = new Map();
+  const savedPath = saved.lxc_path || saved.default_path;
+  const savedPool = saved.zfs_pool || pools.find(p => savedPath?.startsWith(p.mountpoint.replace(/\/+$/, '') + '/'))?.name || '';
+  const options = pools.map(p => new Option(`${p.mountpoint} · ${p.name} · ${p.size}`, p.name));
+  if (savedPool && !volumes.has(savedPool)) options.unshift(new Option(`${savedPool}（当前配置，未检测到）`, savedPool));
+  if (!savedPool) options.unshift(new Option(pools.length ? '请选择存储卷' : '未检测到 btrfs 存储卷', ''));
+  sel.replaceChildren(...options);
+  sel.value = savedPool || (wizardSave && pools.length === 1 ? pools[0].name : '');
+
+  const pathsFor = pool => volumes.has(pool) ? defaultStoragePaths(volumes.get(pool).mountpoint) : {};
+  let selectedPool = sel.value;
+  const fill = values => {
+    for (const [key, input] of Object.entries(fields)) input.value = values[key] || '';
+    if (wizardSave) wizardSave.disabled = !volumes.has(sel.value);
+  };
+  const configured = Object.fromEntries(Object.keys(fields).map(k => [k, saved[k]]).filter(([, v]) => v));
+  if (savedPath) configured.lxc_path = savedPath;
+  fill({ ...pathsFor(selectedPool), ...configured });
+
+  sel.onchange = () => {
+    drafts.set(selectedPool, Object.fromEntries(Object.entries(fields).map(([k, input]) => [k, input.value])));
+    selectedPool = sel.value;
+    fill(drafts.get(selectedPool) || pathsFor(selectedPool));
+  };
+}
 
 async function handleSaveSettings(e) {
   e.preventDefault();
@@ -1992,40 +1991,21 @@ function showSetupWizard() {
   wizard.querySelector('#wiz-path').value = '';
   wizard.querySelector('#wiz-backup-path').value = '';
   wizard.querySelector('#wiz-cache').value = '';
+  wizard.querySelector('#wiz-save-btn').disabled = true;
   wizard.querySelector('#wiz-lxc-mirror').value = 'https://mirrors.tuna.tsinghua.edu.cn/lxc-images';
   loadWizardPools();
   wizard.classList.add('active');
+  wizard.querySelector('#wiz-zfs-pool').focus({ preventScroll: true });
 }
 
 async function loadWizardPools() {
   try {
     const r = await sys('/zfs/pools');
-    const pools = r.data || [];
-    const sel = document.getElementById('wiz-zfs-pool');
-    if (!sel) return;
-    sel.innerHTML = pools.map(p =>
-      `<option value="${esc(p.name)}" data-mp="${esc(p.mountpoint || '/')}">${esc(p.mountpoint)} (${esc(p.name)}, ${esc(p.size)})</option>`
-    ).join('');
-    if (sel.options.length === 0) {
-      sel.innerHTML = '<option value="">未检测到 btrfs 卷</option>';
-    } else if (sel.options.length === 1) {
-      // Auto-select the only pool
-      sel.selectedIndex = 0;
-      handleWizardPoolChange();
-    }
+    configureStoragePicker('wiz', r.data || []);
   } catch(e) {
     const sel = document.getElementById('wiz-zfs-pool');
     if (sel) sel.innerHTML = '<option value="">加载失败</option>';
   }
-}
-
-function handleWizardPoolChange() {
-  const sel = document.getElementById('wiz-zfs-pool');
-  if (!sel?.value) return;
-  const mp = sel.options[sel.selectedIndex]?.getAttribute('data-mp') || '/';
-  document.getElementById('wiz-path').value = mp + '/1000/lxc';
-  document.getElementById('wiz-backup-path').value = mp + '/1000/lxc/bak';
-  document.getElementById('wiz-cache').value = mp + '/1000/lxc/template';
 }
 
 async function handleSaveWizardSettings(e) {
@@ -2357,6 +2337,17 @@ document.addEventListener('DOMContentLoaded', async () => {
   startAutoRefresh();
 });
 document.addEventListener('keydown', e => {
+  const dialog = document.querySelector('.panel-dialog.active');
+  if (dialog && e.key === 'Tab') {
+    const controls = [...dialog.querySelectorAll('button:not(:disabled), select:not(:disabled), input:not(:disabled)')];
+    const first = controls[0], last = controls.at(-1);
+    const active = document.activeElement;
+    if (controls.length && (!controls.includes(active) || (e.shiftKey ? active === first : active === last))) {
+      e.preventDefault();
+      (e.shiftKey ? last : first).focus();
+    }
+    return;
+  }
   if (e.key !== 'Escape') return;
   if (menuTrigger) closeContainerMenu(true);
   else if (document.getElementById('prompt-modal').classList.contains('active')) closePrompt();
