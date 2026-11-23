@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import posixpath
 import re
 import shutil
 import stat
@@ -20,6 +21,19 @@ SYSTEM_TEMPLATE = Path("/usr/share/lxc/templates/lxc-download")
 LEDGER_NAME = "host-packages.json"
 DEFAULT_LXC_PATH = Path("/vol1/1000/lxc")
 APP_PATH = Path("/var/apps/lxcmanager")
+
+# fnOS 的手动 fpk 升级实际执行“卸载 + 安装”，会重建 @appconf/@appdata/@apphome，
+# 所以后端把设置镜像到应用目录之外；只在配置缺失时用它恢复，绝不覆盖已有配置。
+SETTINGS_MIRROR = Path("/var/lib/lxcmanager/fnlxc.cfg")
+# 必须与 fnlxc.DEFAULT_SETTINGS 的键一致（tests/test_runtime.py 校验）
+SETTINGS_KEYS = frozenset((
+    "default_path", "zfs_pool", "default_interface", "backup_path", "backup_keep",
+    "backup_compression", "backup_threads", "backup_use_snapshot", "backup_max_per_container",
+    "lxc_path", "lxc_mirror", "stop_timeout", "network_type", "cache_dir",
+))
+SETTINGS_PATH_KEYS = frozenset(("default_path", "lxc_path", "backup_path", "cache_dir"))
+SETTINGS_MIRROR_MAX_BYTES = 64 * 1024
+_CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
 
 
 def run(*args, timeout=20):
@@ -281,6 +295,127 @@ def private_mirror_template(target):
         temp.unlink(missing_ok=True)
 
 
+def mirror_stat_ok(info):
+    """镜像必须是 root 拥有的普通文件，且没有任何 group/other 权限位。"""
+    return stat.S_ISREG(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o077
+
+
+def parse_settings_lines(text):
+    """严格解析镜像内容为 [(key, value), ...]；任何一行不合格就整份拒绝（ValueError）。"""
+    if text.endswith("\n"):
+        text = text[:-1]
+    if not text:
+        raise ValueError("内容为空")
+    rows, seen = [], set()
+    for number, line in enumerate(text.split("\n"), 1):
+        key, sep, value = line.partition("=")
+        if not sep:
+            raise ValueError(f"第 {number} 行不是 key=value")
+        if key not in SETTINGS_KEYS:
+            raise ValueError(f"第 {number} 行键不在白名单内：{key[:40]!r}")
+        if key in seen:
+            raise ValueError(f"键 {key} 重复")
+        if _CONTROL_CHARS.search(value):
+            raise ValueError(f"键 {key} 的值含控制字符")
+        if key in SETTINGS_PATH_KEYS and (not value.startswith("/") or posixpath.normpath(value) != value):
+            raise ValueError(f"键 {key} 不是规范的绝对路径")
+        seen.add(key)
+        rows.append((key, value))
+    return rows
+
+
+def render_settings(settings):
+    """按白名单过滤设置并渲染为镜像文本；过滤后仍不合格则抛 ValueError。"""
+    text = "".join(f"{key}={value}\n" for key, value in
+                   ((k, str(v)) for k, v in dict(settings).items() if k in SETTINGS_KEYS))
+    parse_settings_lines(text)
+    return text
+
+
+def read_settings_mirror(path=SETTINGS_MIRROR):
+    """返回 (rows, error)。镜像不存在时为 (None, None)；不合格时 rows 为 None 并给出原因。"""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        return None, None
+    except OSError as exc:
+        return None, f"无法打开（{exc}）"
+    with os.fdopen(fd, "rb") as f:
+        if not mirror_stat_ok(os.fstat(f.fileno())):
+            return None, "不是 root 所有的普通文件，或权限包含 group/other 位"
+        data = f.read(SETTINGS_MIRROR_MAX_BYTES + 1)
+    if len(data) > SETTINGS_MIRROR_MAX_BYTES:
+        return None, "文件过大"
+    try:
+        return parse_settings_lines(data.decode("utf-8")), None
+    except (UnicodeDecodeError, ValueError) as exc:
+        return None, str(exc)
+
+
+def write_settings_mirror(settings, path=SETTINGS_MIRROR):
+    """以 0600 原子写入镜像（目录 0700，临时文件 + os.replace）。调用方需是 root。"""
+    text = render_settings(settings)
+    path = Path(path)
+    directory = path.parent
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = os.lstat(directory)
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode) or (
+            hasattr(os, "geteuid") and info.st_uid != os.geteuid()):
+        raise RuntimeError(f"镜像目录 {directory} 不是本进程所有的普通目录")
+    os.chmod(directory, 0o700)
+    fd, temp = tempfile.mkstemp(dir=directory, prefix=".fnlxc.cfg.")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(temp, 0o600)
+        os.replace(temp, path)
+    except BaseException:
+        try:
+            os.unlink(temp)
+        except OSError:
+            pass
+        raise
+
+
+def remove_settings_mirror(path=SETTINGS_MIRROR):
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+
+
+def restore_settings(settings_file, mirror=SETTINGS_MIRROR):
+    """配置缺失时从镜像恢复。返回 (restored, message)；已有配置时什么都不做。"""
+    settings_file = Path(settings_file)
+    if os.path.lexists(settings_file):
+        return False, None
+    rows, error = read_settings_mirror(mirror)
+    if error:
+        return False, f"设置镜像 {mirror} 已整份忽略：{error}"
+    if rows is None:
+        return False, None
+    text = "".join(f"{key}={value}\n" for key, value in rows)
+    settings_file.parent.mkdir(parents=True, exist_ok=True)
+    # O_EXCL：哪怕检查之后有人刚创建了配置，也绝不覆盖
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(settings_file, flags, 0o600)
+    except FileExistsError:
+        return False, None
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+    except BaseException:
+        settings_file.unlink(missing_ok=True)
+        raise
+    return True, f"已从 {mirror} 恢复设置到 {settings_file}"
+
+
 if __name__ == "__main__":
     try:
         conf, storage = settings_paths()
@@ -289,6 +424,10 @@ if __name__ == "__main__":
             private_mirror_template(Path(os.environ["TRIM_APPDEST"]))
         elif sys.argv[1] == "template":
             private_mirror_template(Path(os.environ["TRIM_APPDEST"]))
+        elif sys.argv[1] == "restore-settings":
+            restored, message = restore_settings(conf / "fnlxc.cfg")
+            if message:
+                print(message, file=sys.stderr)
         elif sys.argv[1] == "uninstall":
             uninstall(os.environ.get("wizard_uninstall_mode") or "keep_running", conf, storage)
     except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:

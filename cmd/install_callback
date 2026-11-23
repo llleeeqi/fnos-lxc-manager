@@ -48,3 +48,12 @@ if [[ ! -e "$sudoers" && ! -L "$sudoers" ]]; then
     # Publish without clobbering a file another administrator has added.
     ln "$sudoers_tmp" "$sudoers"
 fi
+
+# fnOS 的手动 fpk 升级实际是“卸载 + 安装”，@appconf 会被重建。配置缺失时，从后端维护的
+# /var/lib/lxcmanager/fnlxc.cfg 镜像恢复（root 0600、白名单键、规范绝对路径，任一不符整份忽略）；
+# 已存在的配置绝不覆盖。失败不影响安装，后端启动时还会再兜底一次。
+if ! restore_output="$(python3 "$APP_DEST/server/host_environment.py" restore-settings 2>&1)"; then
+    printf '设置镜像恢复失败（不影响安装）：%s\n' "$restore_output" >&2
+elif [[ -n $restore_output ]]; then
+    printf '%s\n' "$restore_output" >&2
+fi

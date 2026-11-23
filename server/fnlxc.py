@@ -27,6 +27,11 @@ import threading
 from urllib.parse import urlsplit
 
 try:
+    import host_environment as _hostenv          # 生产：fnlxc_server 在 server/ 目录下直接运行
+except ImportError:
+    from server import host_environment as _hostenv  # 测试：以 server 包导入
+
+try:
     from aiohttp import web
 except ImportError:
     from http.server import HTTPServer, BaseHTTPRequestHandler
@@ -49,20 +54,25 @@ _formatter = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s")
 
 # 添加 handler 前先检查，防止重复（模块热重载场景）
 if not _logger.handlers:
-    # 终端输出（供 main 捕获重定向到 fnlxc.log）
-    _ch = logging.StreamHandler()
-    _ch.setFormatter(_formatter)
-    _logger.addHandler(_ch)
-
     # 带轮转的日志文件（/var/log/apps/fnlxc.log）
+    _file_log_ok = False
     try:
         _fh = logging.handlers.RotatingFileHandler(
             LOG_FILE, maxBytes=LOG_MAX_BYTES, backupCount=LOG_BACKUP_COUNT
         )
         _fh.setFormatter(_formatter)
         _logger.addHandler(_fh)
+        _file_log_ok = True
     except Exception:
         pass  # 日志目录不存在则跳过，不崩溃
+
+    # 终端输出（cmd/main 把 stderr 追加到 ${TRIM_PKGVAR}/fnlxc.log，该文件不会轮转）
+    # 轮转文件可用时只把 WARNING 以上送到 stderr，避免 INFO 级日志把它无限撑大
+    _ch = logging.StreamHandler()
+    _ch.setFormatter(_formatter)
+    if _file_log_ok:
+        _ch.setLevel(logging.WARNING)
+    _logger.addHandler(_ch)
 
 logger = _logger
 
@@ -71,10 +81,28 @@ if "HOME" not in os.environ or not os.environ.get("HOME"):
     os.environ["HOME"] = "/vol1/1000/lxc"
 logger.info("HOME=%s", os.environ.get("HOME", "NOT SET"))
 
-APP_VERSION = "2.5.5"
 # --- Paths ---
 APP_ROOT = os.path.normpath(os.environ.get("TRIM_APPDEST", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")))
 UI_DIR = os.path.join(APP_ROOT, "ui")
+
+# 版本号：build.sh 把 manifest 的 version 写进 app/.version，优先读它；常量只是兜底
+APP_VERSION_FALLBACK = "2.6.4"
+
+
+def _read_app_version():
+    for _p in (os.path.join(APP_ROOT, ".version"),
+               os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".version"))):
+        try:
+            with open(_p) as _f:
+                _v = _f.read().strip()
+            if _v:
+                return _v
+        except Exception:
+            continue
+    return APP_VERSION_FALLBACK
+
+
+APP_VERSION = _read_app_version()
 GATEWAY_PREFIX = os.environ.get("GATEWAY_PREFIX", "/app/lxcmanager")
 SOCKET_PATH = os.environ.get("TRIM_SERVICE_SOCKET", "/var/apps/lxcmanager/lxcmanager.sock")
 # 配置路径：TRIM_PKGETC 已包含应用目录（如 /usr/local/apps/@appconf/fnlxc）
@@ -85,7 +113,27 @@ if _CFG_DIR:
 else:
     _cfg_base = os.path.join(APP_ROOT, "config")
     SETTINGS_FILE = os.path.join(_cfg_base, "fnlxc.cfg")
-os.makedirs(os.path.dirname(SETTINGS_FILE), exist_ok=True)
+try:
+    os.makedirs(os.path.dirname(SETTINGS_FILE), exist_ok=True)
+except Exception as _e:
+    # 目录无权限时不要在导入期崩溃；save_settings 时会再试一次并返回明确错误
+    logger.warning("创建配置目录失败 %s: %s", os.path.dirname(SETTINGS_FILE), _e)
+
+
+def _is_root():
+    return hasattr(os, "geteuid") and os.geteuid() == 0
+
+
+# 手动 fpk 升级 = 卸载 + 安装，@appconf 会被重建：配置缺失时从应用目录外的镜像恢复
+# （install_callback 也会做同样的事；这里兜底 install_callback 没被调用的情况）。
+# 只在作为服务启动时执行，且必须早于下面按配置读取 LXC_PATH；已存在的配置绝不覆盖。
+if __name__ == "__main__":
+    try:
+        _restored, _restore_msg = _hostenv.restore_settings(SETTINGS_FILE)
+        if _restore_msg:
+            (logger.info if _restored else logger.warning)(_restore_msg)
+    except Exception as _e:
+        logger.warning("从设置镜像恢复失败: %s", _e)
 # 默认 LXC 容器路径（会被 settings 文件覆盖）
 LXC_PATH = "/vol1/1000/lxc"
 # 启动时从配置读取 LXC_PATH 和存储卷名（覆盖默认值）
@@ -492,17 +540,12 @@ def _stop_containers_under_path(lxc_path, timeout=30):
     """停止指定路径下所有运行中的容器（同步版，供 executor 调用）"""
     if not lxc_path or not os.path.isdir(lxc_path):
         return
-    try:
-        r = subprocess.run(
-            ["/usr/bin/lxc-ls", "--fancy"],
-            capture_output=True, text=True, timeout=15
-        )
-    except Exception as e:
-        logger.warning("lxc-ls 列出容器失败: %s", e)
+    r = run_lxc("ls", ["--fancy"], timeout=15)
+    if r["code"] != 0:
+        if r["code"] < 0:
+            logger.warning("lxc-ls 列出容器失败: %s", r["stderr"])
         return
-    if r.returncode != 0:
-        return
-    for line in r.stdout.strip().split("\n")[1:]:
+    for line in r["stdout"].strip().split("\n")[1:]:
         if not line.strip():
             continue
         parts = line.split(None, 7)
@@ -511,10 +554,7 @@ def _stop_containers_under_path(lxc_path, timeout=30):
         name, state = parts[0], parts[1].lower()
         if state == "running":
             logger.info("停止运行中的容器: %s", name)
-            subprocess.run(
-                ["/usr/bin/lxc-stop", "-n", name, "-t", str(timeout)],
-                capture_output=True, timeout=timeout + 5
-            )
+            run_lxc("stop", ["-n", name, "-t", str(timeout)], timeout=timeout + 5)
 
 
 def cleanup_old_pool_datasets(old_pool, old_lxc_path=None):
@@ -762,26 +802,32 @@ backup_tasks_lock = threading.Lock()
 
 def start_backup_task(name):
     """在后台线程中执行容器备份（btrfs send | xz）。实时更新进度到 backup_tasks[name]"""
-    def _run():
-        settings = load_settings()
-        backup_dir = os.path.join(settings.get("backup_path", "/vol1/1000/lxc/bak"), name)
-        os.makedirs(backup_dir, exist_ok=True)
+    def _fail(task, msg):
+        # 进度接口优先读任务文件，只改内存不落盘的话前端会永远看到 running
+        with backup_tasks_lock:
+            task["status"] = "error"
+            task["error"] = msg
+        _save_task("backup", name, task)
 
+    def _run():
         with backup_tasks_lock:
             task = backup_tasks.get(name)
         if not task:
             return
+        try:
+            settings = load_settings()
+            backup_dir = os.path.join(settings.get("backup_path", "/vol1/1000/lxc/bak"), name)
+            os.makedirs(backup_dir, exist_ok=True)
+        except Exception as e:
+            _fail(task, f"创建备份目录失败: {e}")
+            return
         if not container_is_zfs(name):
-            with backup_tasks_lock:
-                task["status"] = "error"
-                task["error"] = "只有 btrfs 子卷容器支持备份（当前容器为 dir 目录）"
+            _fail(task, "只有 btrfs 子卷容器支持备份（当前容器为 dir 目录）")
             return
 
         dataset = zfs_container_dataset(name)
         if not dataset:
-            with backup_tasks_lock:
-                task["status"] = "error"
-                task["error"] = f"无法获取容器 {name} 的 rootfs 路径"
+            _fail(task, f"无法获取容器 {name} 的 rootfs 路径")
             return
 
         _run_zfs_backup(name, dataset, backup_dir, task)
@@ -835,15 +881,11 @@ def _run_zfs_backup(name, dataset, backup_dir, task):
 
         # 2. 检查是否在运行
         try:
-            info_r = subprocess.run(
-                ["lxc-info", "-n", name, "-s"],
-                capture_output=True, text=True, timeout=10
-            )
-            if "running" in info_r.stdout.lower():
+            info_r = run_lxc("info", ["-n", name, "-s"], timeout=10)
+            if "running" in info_r["stdout"].lower():
                 was_running = True
                 logger.info("容器 %s 正在运行，停止中...", name)
-                subprocess.run(["lxc-stop", "-n", name, "-t", "15"],
-                               capture_output=True, timeout=30)
+                run_lxc("stop", ["-n", name, "-t", "15"], timeout=30)
         except Exception:
             pass
 
@@ -858,9 +900,14 @@ def _run_zfs_backup(name, dataset, backup_dir, task):
             zfs_send_cmd = send_snapshot_argv(dataset, tmp_snap)
             xz_cmd = ["xz", f"-T{threads}", "-6"]
 
-            with open(output_file, "wb") as f:
-                send_proc = subprocess.Popen(zfs_send_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-                xz_proc = subprocess.Popen(xz_cmd, stdin=send_proc.stdout, stdout=f, stderr=subprocess.PIPE)
+            # stderr 不能用 PIPE：进程存活期间无人读取，btrfs send 刷满 64KB 管道缓冲就会死锁，
+            # 备份线程永远卡在 running。改写到临时文件，结束后再读。
+            import tempfile
+            with open(output_file, "wb") as f, \
+                    tempfile.TemporaryFile() as send_err, \
+                    tempfile.TemporaryFile() as xz_err:
+                send_proc = subprocess.Popen(zfs_send_cmd, stdout=subprocess.PIPE, stderr=send_err)
+                xz_proc = subprocess.Popen(xz_cmd, stdin=send_proc.stdout, stdout=f, stderr=xz_err)
                 send_proc.stdout.close()
 
                 task["proc"] = xz_proc
@@ -876,6 +923,15 @@ def _run_zfs_backup(name, dataset, backup_dir, task):
 
                 xz_proc.wait()
                 send_proc.wait()
+
+                def _read_err(fh):
+                    try:
+                        fh.seek(0)
+                        return fh.read().decode(errors="replace").strip()[-500:]
+                    except Exception:
+                        return ""
+                s_err = _read_err(send_err)
+                x_err = _read_err(xz_err)
 
             with backup_tasks_lock:
                 task["elapsed"] = int(time.time() - task["start_time"])
@@ -894,10 +950,8 @@ def _run_zfs_backup(name, dataset, backup_dir, task):
                 else:
                     err_parts = []
                     if send_proc.returncode:
-                        s_err = send_proc.stderr.read().decode(errors="replace").strip() if send_proc.stderr else ""
                         err_parts.append(f"btrfs send exit={send_proc.returncode}: {s_err}")
                     if xz_proc.returncode:
-                        x_err = xz_proc.stderr.read().decode(errors="replace").strip() if xz_proc.stderr else ""
                         err_parts.append(f"xz exit={xz_proc.returncode}: {x_err}")
                     task["status"] = "error"
                     task["error"] = "; ".join(err_parts) or "备份失败"
@@ -920,8 +974,7 @@ def _run_zfs_backup(name, dataset, backup_dir, task):
     finally:
         if was_running:
             try:
-                subprocess.run(["lxc-start", "-d", "-n", name],
-                               capture_output=True, timeout=30)
+                run_lxc("start", ["-d", "-n", name], timeout=30)
                 logger.info("容器 %s 已重新启动", name)
             except Exception as e:
                 logger.warning("重启容器 %s 失败: %s", name, e)
@@ -1045,10 +1098,23 @@ def run_lxc(bin_key, args, timeout=30):
     except Exception as e:
         return {"code": -3, "stdout": "", "stderr": str(e)}
 
+# lxc 命令专用线程池：默认 executor 只有 min(32, cpu+4) 个线程，容器一多列表接口就把它占满，
+# 其他请求（甚至终端）全部排队。独立一个池，互不干扰。
+# （ThreadPoolExecutor 已在文件头导入；_summary_workers / _disk_workers 是部署分支自己的专用池，互不影响）
+_LXC_EXECUTOR = ThreadPoolExecutor(max_workers=16, thread_name_prefix="lxc-cmd")
+
+
 async def async_run_lxc(bin_key, args, timeout=30):
     """异步包装：在 executor 线程池执行 run_lxc，不阻塞事件循环"""
     loop = asyncio.get_event_loop()
-    return await loop.run_in_executor(None, run_lxc, bin_key, args, timeout)
+    return await loop.run_in_executor(_LXC_EXECUTOR, run_lxc, bin_key, args, timeout)
+
+
+async def async_call(fn, *args, **kwargs):
+    """把任意阻塞函数（btrfs/rsync/subprocess）丢到默认 executor，不卡事件循环"""
+    import functools
+    loop = asyncio.get_event_loop()
+    return await loop.run_in_executor(None, functools.partial(fn, *args, **kwargs))
 
 async def async_list_containers():
     rows = parse_container_states(await async_run_lxc("ls", ["--fancy"], timeout=5))
@@ -1065,7 +1131,18 @@ _summary_workers = ThreadPoolExecutor(max_workers=4, thread_name_prefix="lxc-sum
 async def async_get_container_info(name):
     """异步版 get_container_info — 委托至同步版"""
     loop = asyncio.get_event_loop()
-    return await loop.run_in_executor(None, get_container_info, name)
+    return await loop.run_in_executor(_LXC_EXECUTOR, get_container_info, name)
+
+
+def _forget_container_samples(name):
+    """删除容器后清理 CPU/网速采样缓存，避免按容器名的 dict 永久残留"""
+    try:
+        with _prev_network_lock:
+            _prev_network.pop(name, None)
+        with _prev_cpu_lock:
+            _prev_cpu.pop(name, None)
+    except Exception:
+        pass
 
 def parse_int(text, default=0):
     try: return int(text)
@@ -1086,16 +1163,44 @@ def load_settings():
 
 def save_settings(updates):
     s = load_settings()
-    # 防止换行符注入：设置值不能含换行或回车
+    # 防止配置注入：键值都不能含换行等控制字符（也保证设置镜像能通过校验）
     for k, v in updates.items():
-        if '\n' in v or '\r' in v:
-            raise ValueError(f"设置值不能包含换行符: {k}")
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in str(k) + str(v)):
+            raise ValueError(f"设置项不能包含换行或控制字符: {k}")
     s.update(updates)
     os.makedirs(os.path.dirname(SETTINGS_FILE), exist_ok=True)
     with open(SETTINGS_FILE, "w") as f:
         for k, v in s.items():
             f.write(f"{k}={v}\n")
+    mirror_settings(s)
     return s
+
+
+def mirror_settings(settings):
+    """把设置以 root 0600 镜像到 /var/lib/lxcmanager（应用目录之外），供升级/重装后找回。
+    失败只记 WARNING，不影响保存本身。返回是否写入。"""
+    if not _is_root():
+        return False
+    try:
+        _hostenv.write_settings_mirror(settings)
+        return True
+    except Exception as e:
+        logger.warning("写入设置镜像 %s 失败: %s", _hostenv.SETTINGS_MIRROR, e)
+        return False
+
+
+def sync_settings_mirror():
+    """启动时把现有配置同步一次到镜像（老版本升级上来、从未保存过设置时也能建立镜像）。"""
+    if not os.path.isfile(SETTINGS_FILE):
+        return False
+    settings = {}
+    with open(SETTINGS_FILE, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            line = line.strip()
+            if "=" in line and not line.startswith("#"):
+                k, v = line.split("=", 1)
+                settings[k.strip()] = v.strip()
+    return mirror_settings(settings)
 
 def ensure_storage(pool=None, lxc_path=None, backup_path=None, cache_dir=None):
     """确保存储目录存在，并在 btrfs 上准备好 LXC_PATH 顶层子卷
@@ -1179,6 +1284,10 @@ def write_metadata(name, key, value):
     prefix = CONFIG_META_KEYS.get(key)
     if not prefix:
         return False, f"未知元数据: {key}"
+    # 元数据直接写进 LXC config；值里带换行就能追加任意 lxc.* 配置行（如 lxc.hook.*，以 root 执行）
+    value = str(value if value is not None else "")
+    if "\n" in value or "\r" in value or "\x00" in value:
+        return False, "元数据不能包含换行符"
     if not os.path.isfile(config_path):
         return False, "配置文件未找到"
     try:
@@ -1590,6 +1699,27 @@ def collect_container_metrics(name):
         sample["rx"], sample["tx"] = info["network_rx"], info["network_tx"]
     sample["read"], sample["write"] = read_io_counters(cgroup)
     return sample, None
+
+
+_metrics_workers = ThreadPoolExecutor(max_workers=8, thread_name_prefix="lxc-metrics")
+
+
+def collect_all_container_metrics():
+    """批量监控：一次 lxc-ls 列出全部容器，只对 running/frozen 的并行采样（停止的容器不采）。
+
+    返回 {"sampled_at": 墙钟秒, "containers": {name: 同单容器 metrics 字段}, "states": {name: state}}；
+    states 覆盖全部容器，前端据此区分“已停止”（保留缓冲）与“已删除”（丢弃缓冲）。"""
+    rows = parse_container_states(run_lxc("ls", ["--fancy"], timeout=5))
+    states = dict(rows)
+    active = [name for name, state in rows if state in ("running", "frozen")]
+    containers = {}
+    for name, (sample, _error) in zip(active, _metrics_workers.map(collect_container_metrics, active)):
+        if sample is None:
+            continue  # 采样期间容器消失：保留 ls 给出的状态，不出点
+        states[name] = sample["state"]
+        if sample["state"] in ("running", "frozen"):
+            containers[name] = sample
+    return {"sampled_at": time.time(), "containers": containers, "states": states}
 
 
 def get_container_info(name, allow_ip_attach=True):
@@ -2492,23 +2622,13 @@ def write_container_network_config(name):
         pid_path = os.path.join(LXC_PATH, name, "rootfs", "..")  # just for path check
         # 通过 lxc-attach 应用网络配置，失败不阻断
         try:
-            import subprocess
+            # 容器没在跑时 lxc-attach 立刻失败，不必先查状态；统一走 run_lxc（非 root 自动 sudo）
             if is_ubuntu:
-                subprocess.run(
-                    ["lxc-attach", "-n", name, "--", "netplan", "apply"],
-                    capture_output=True, text=True, timeout=15
-                )
+                run_lxc("attach", ["-n", name, "--", "netplan", "apply"], timeout=15)
             elif is_debian:
-                subprocess.run(
-                    ["lxc-attach", "-n", name, "--",
-                     "systemctl", "restart", "networking"],
-                    capture_output=True, text=True, timeout=15
-                )
+                run_lxc("attach", ["-n", name, "--", "systemctl", "restart", "networking"], timeout=15)
             # 通用后备：直接运行 dhclient
-            subprocess.run(
-                ["lxc-attach", "-n", name, "--", "dhclient", "-v", "eth0"],
-                capture_output=True, text=True, timeout=15
-            )
+            run_lxc("attach", ["-n", name, "--", "dhclient", "-v", "eth0"], timeout=15)
         except Exception:
             pass
 
@@ -2622,6 +2742,251 @@ def get_cpu_info():
         "threads_per_core": max(1, count // max(1, len(cores))) if cores else 1,
     }
 
+
+# ══════════════════════════════════════════════════
+# 宿主 LXC 软件包：查看 / 升级（apt）
+# ══════════════════════════════════════════════════
+# 注意：这里更新的是宿主机上的 lxc 系统包，不是本应用自身。
+LXC_UPGRADE_PACKAGES = ["lxc", "lxc-templates", "lxcfs", "liblxc-common", "liblxc1"]
+# host_environment.py 安装时记录本应用新装的系统包及版本；版本变化后“卸载并清理 LXC 环境”会被拒绝
+HOST_PACKAGE_LEDGER = os.path.join(os.path.dirname(SETTINGS_FILE), "host-packages.json")
+_LXC_UPGRADE_LOG_MAX = 2000          # 任务文件里最多保留的输出行数
+_LXC_UPGRADE_TIMEOUT = 1800          # apt-get install 总超时（秒）
+_lxc_upgrade_lock = threading.Lock()
+_lxc_upgrade_running = False         # 只信内存标志：后端重启后线程已不存在，任务文件里的 running 不可信
+
+
+def _sys_run(argv, timeout, use_sudo=False, env=None):
+    """运行系统命令（同步，供 executor 调用）。use_sudo 且非 root 时加 sudo -n。"""
+    if use_sudo and os.geteuid() != 0:
+        argv = ["sudo", "-n"] + list(argv)
+    run_env = dict(os.environ)
+    run_env["LC_ALL"] = "C"          # 解析 apt-cache policy 输出需要英文
+    if env:
+        run_env.update(env)
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout,
+                           env=run_env, stdin=subprocess.DEVNULL, errors="replace")
+        return {"code": r.returncode, "stdout": r.stdout, "stderr": r.stderr}
+    except FileNotFoundError:
+        return {"code": -2, "stdout": "", "stderr": f"命令未找到: {argv[0]}"}
+    except subprocess.TimeoutExpired:
+        return {"code": -1, "stdout": "", "stderr": f"命令超时（{timeout}s）"}
+    except Exception as e:
+        return {"code": -3, "stdout": "", "stderr": str(e)}
+
+
+def _deb_version_gt(a, b):
+    """a > b（Debian 版本比较）；dpkg 不可用时退化为“不相等即视为更新”"""
+    if not a or not b:
+        return False
+    r = _sys_run(["/usr/bin/dpkg", "--compare-versions", a, "gt", b], timeout=10)
+    if r["code"] in (0, 1):
+        return r["code"] == 0
+    return a != b
+
+
+def _lxc_package_versions(refresh=False):
+    """读取 lxc 相关包的已装/候选版本。dpkg-query / apt-cache 只读，不需要 root。"""
+    result = {
+        "installed": "", "candidate": "", "upgradable": False,
+        "packages": [], "running_containers": 0,
+        "refreshed": False, "refresh_error": "",
+        "upgrade_running": _lxc_upgrade_running,
+    }
+    if refresh:
+        if _lxc_upgrade_running:
+            result["refresh_error"] = "升级进行中，跳过 apt-get update"
+        else:
+            r = _sys_run(["/usr/bin/apt-get", "update", "-q"], timeout=120, use_sudo=True,
+                         env={"DEBIAN_FRONTEND": "noninteractive"})
+            if r["code"] == 0:
+                result["refreshed"] = True
+            else:
+                result["refresh_error"] = (r["stderr"] or r["stdout"]).strip()[-500:] or f"apt-get update 失败 (rc={r['code']})"
+
+    installed = {}
+    r = _sys_run(["/usr/bin/dpkg-query", "-W", "-f=${Package}\t${Version}\t${db:Status-Abbrev}\n"]
+                 + LXC_UPGRADE_PACKAGES, timeout=20)
+    # 有包未安装时 dpkg-query 返回 1，但已安装包的行照样输出
+    for line in r["stdout"].splitlines():
+        parts = line.split("\t")
+        if len(parts) >= 3 and parts[2].startswith("i"):
+            installed[parts[0].split(":")[0]] = parts[1].strip()
+
+    candidate = {}
+    r = _sys_run(["/usr/bin/apt-cache", "policy"] + LXC_UPGRADE_PACKAGES, timeout=30)
+    cur = None
+    for line in r["stdout"].splitlines():
+        if line and not line[0].isspace() and line.rstrip().endswith(":"):
+            cur = line.rstrip()[:-1].split(":")[0]
+        elif cur and line.strip().startswith("Candidate:"):
+            v = line.split(":", 1)[1].strip()
+            candidate[cur] = "" if v == "(none)" else v
+
+    any_up = False
+    for p in LXC_UPGRADE_PACKAGES:
+        inst = installed.get(p, "")
+        cand = candidate.get(p, "")
+        up = bool(inst and cand and _deb_version_gt(cand, inst))
+        any_up = any_up or up
+        result["packages"].append({"name": p, "installed": inst, "candidate": cand, "upgradable": up})
+    result["installed"] = installed.get("lxc", "")
+    result["candidate"] = candidate.get("lxc", "")
+    result["upgradable"] = any_up
+
+    rr = run_lxc("ls", ["--running", "-1"], timeout=10)
+    if rr["code"] == 0:
+        result["running_containers"] = len([n for n in rr["stdout"].split() if n.strip()])
+    return result
+
+
+def _refresh_private_mirror_template():
+    """lxc-templates 升级后，按新的系统 lxc-download 重新生成私有镜像模板。
+
+    与 cmd/upgrade_callback 一样调用 host_environment.private_mirror_template：
+    只写 APP_ROOT/templates/lxc-download-mirror，**不改** /usr/share/lxc/templates 下的包文件
+    （改了会被 dpkg --verify 判为本地修改，卸载时阻止清理 LXC 环境）。返回一行说明。"""
+    try:
+        from pathlib import Path as _Path
+        _hostenv.private_mirror_template(_Path(APP_ROOT))
+        target = os.path.join(APP_ROOT, "templates", "lxc-download-mirror")
+        if os.path.isfile(target):
+            return f"已按新版 lxc-download 重新生成私有镜像模板 {target}"
+        return "系统 lxc-download 模板不存在，未生成私有镜像模板"
+    except Exception as e:
+        return f"重新生成私有镜像模板失败（镜像源下载可能仍用旧模板）: {e}"
+
+
+def _ledger_packages_changed(before, after):
+    """返回安装记录里登记过、且本次升级改变了版本的包名列表（读不到记录则返回空）"""
+    try:
+        with open(HOST_PACKAGE_LEDGER, encoding="utf-8") as f:
+            owned = json.load(f).get("packages", {})
+    except Exception:
+        return []
+    changed = []
+    for name in owned:
+        base = name.split(":", 1)[0]
+        if base in before and before.get(base) != after.get(base):
+            changed.append(base)
+    return changed
+
+
+def _lxc_upgrade_worker():
+    """后台线程：apt-get install --only-upgrade，输出逐行写任务文件"""
+    task = {"status": "running", "msg": "正在升级 LXC 软件包...", "log": [],
+            "started_at": int(time.time()), "finished_at": 0, "returncode": None}
+    _save_task("sysupgrade", "lxc", task)
+
+    def _log(line):
+        task["log"].append(line.rstrip("\n"))
+        if len(task["log"]) > _LXC_UPGRADE_LOG_MAX:
+            del task["log"][:len(task["log"]) - _LXC_UPGRADE_LOG_MAX]
+
+    try:
+        before = {p["name"]: p["installed"] for p in _lxc_package_versions(refresh=False)["packages"]}
+    except Exception:
+        before = {}
+
+    proc = None
+    killer = None
+    try:
+        argv = ["/usr/bin/apt-get", "install", "-y", "--only-upgrade",
+                # 配置文件冲突时保留本地版本，否则 dpkg 会停下来问（stdin 是 /dev/null，直接失败）
+                "-o", "Dpkg::Options::=--force-confdef",
+                "-o", "Dpkg::Options::=--force-confold"] + LXC_UPGRADE_PACKAGES
+        if os.geteuid() != 0:
+            argv = ["sudo", "-n"] + argv
+            # 部署分支的 /etc/sudoers.d/lxcmanager 只放行 lxc-* 命令，服务帐号身份下这里通常会被 sudo 拒绝
+            _log("[提示] 后端未以 root 运行，apt-get 需经 sudo -n；若被拒绝，请以 root 运行后端或在宿主手动执行下列命令")
+        env = dict(os.environ)
+        env["DEBIAN_FRONTEND"] = "noninteractive"
+        env["APT_LISTCHANGES_FRONTEND"] = "none"
+        _log("$ " + " ".join(argv))
+        _save_task("sysupgrade", "lxc", task)
+        proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                stdin=subprocess.DEVNULL, env=env,
+                                text=True, errors="replace", bufsize=1)
+        killer = threading.Timer(_LXC_UPGRADE_TIMEOUT, lambda: proc.kill())
+        killer.daemon = True
+        killer.start()
+        last_save = 0.0
+        for line in proc.stdout:
+            _log(line)
+            now = time.time()
+            if now - last_save >= 1.0:
+                _save_task("sysupgrade", "lxc", task)
+                last_save = now
+        rc = proc.wait()
+        task["returncode"] = rc
+        _log(f"[apt-get 退出码 {rc}]")
+    except Exception as e:
+        rc = -1
+        task["returncode"] = rc
+        _log(f"[启动 apt-get 失败: {e}]")
+    finally:
+        if killer:
+            killer.cancel()
+        if proc and proc.stdout:
+            try: proc.stdout.close()
+            except Exception: pass
+
+    # 无论 apt 成功与否都重新生成私有镜像模板：即便半途失败，lxc-templates 也可能已被替换
+    try:
+        _log("[后处理] " + _refresh_private_mirror_template())
+    except Exception as e:
+        _log(f"[后处理异常] {e}")
+
+    try:
+        after = _lxc_package_versions(refresh=False)
+        task["versions_after"] = after.get("packages", [])
+        changed = _ledger_packages_changed(before, {p["name"]: p["installed"] for p in task["versions_after"]})
+        if changed:
+            _log("[提示] 以下系统包由本应用安装、本次升级改变了版本：" + ", ".join(changed)
+                 + "。卸载本应用时“清理本应用安装的 LXC 环境”将因版本与安装记录不符而被拒绝，"
+                 + "只能选择仅卸载管理器（容器与 LXC 环境保留）。")
+    except Exception:
+        pass
+    task["status"] = "done" if task.get("returncode") == 0 else "error"
+    task["msg"] = "LXC 升级完成" if task["status"] == "done" else f"LXC 升级失败（退出码 {task.get('returncode')}），详见输出"
+    task["finished_at"] = int(time.time())
+    _save_task("sysupgrade", "lxc", task)
+    logger.info("LXC 软件包升级结束: %s", task["msg"])
+
+
+def _lxc_upgrade_runner():
+    """线程入口：保证任何异常下都会清掉运行标志并落盘错误状态"""
+    global _lxc_upgrade_running
+    try:
+        _lxc_upgrade_worker()
+    except Exception as e:
+        logger.exception("LXC 升级线程异常: %s", e)
+        _save_task("sysupgrade", "lxc", {"status": "error", "msg": f"升级线程异常: {e}",
+                                         "log": [], "finished_at": int(time.time())})
+    finally:
+        with _lxc_upgrade_lock:
+            _lxc_upgrade_running = False
+
+
+def start_lxc_upgrade():
+    """启动升级线程；已有升级在跑返回 False"""
+    global _lxc_upgrade_running
+    with _lxc_upgrade_lock:
+        if _lxc_upgrade_running:
+            return False
+        _lxc_upgrade_running = True
+    # 先同步写一次 running，免得前端第一次轮询读到上一次的 done/error 就停了
+    _save_task("sysupgrade", "lxc", {"status": "running", "msg": "正在启动升级...", "log": [],
+                                     "started_at": int(time.time())})
+    try:
+        threading.Thread(target=_lxc_upgrade_runner, daemon=True, name="lxc-upgrade").start()
+    except Exception:
+        with _lxc_upgrade_lock:
+            _lxc_upgrade_running = False
+        raise
+    return True
+
 # ══════════════════════════════════════════════════
 # API Handlers
 # ══════════════════════════════════════════════════
@@ -2684,6 +3049,22 @@ if HAS_AIOHTTP:
             return web.json_response({"success": False, "error": error}, status=404)
         return web.json_response({"success": True, "data": sample}, headers={"Cache-Control": "no-store"})
 
+    _metrics_all_inflight = None
+
+    async def handle_metrics_all(request):
+        """GET /api/lxc/metrics — 全部运行中/冻结容器的一次批量采样。
+
+        多个浏览器标签页同时每秒轮询时共用同一次进行中的采集，避免线程池被重复的 lxc-info 占满。"""
+        global _metrics_all_inflight
+        if _metrics_all_inflight is None or _metrics_all_inflight.done():
+            _metrics_all_inflight = asyncio.ensure_future(asyncio.to_thread(collect_all_container_metrics))
+        try:
+            data = await asyncio.shield(_metrics_all_inflight)
+        except Exception as e:
+            logger.warning("批量采集容器监控失败: %s", e)
+            return web.json_response({"success": False, "error": f"采集失败: {e}"}, status=500)
+        return web.json_response({"success": True, "data": data}, headers={"Cache-Control": "no-store"})
+
     async def handle_get(request):
         name = request.match_info["name"]
         if not validate_container_name(name):
@@ -2730,13 +3111,15 @@ if HAS_AIOHTTP:
             else:
                 return web.json_response({"success": False, "error": "cmd 必须是字符串或数组"}, status=400)
             # 危险命令黑名单（容器内执行，限制权限命令无意义）
+            # 注意：string 模式下 shell_cmd 是 ["sh","-c",cmd]，必须检查用户命令本身而不是 shell_cmd[0]
             dangerous = ("sudo", "su", "ssh", "scp", "nohup", "chmod", "chown", "passwd",
                          "wget", "curl", "nc", "netcat", "ncat", "bash -i", "python.*-i",
                          "perl.*-e", "ruby.*-e", "php.*-r", "node.*-e", "ruby -e")
-            first = shell_cmd[0].lower() if shell_cmd else ""
+            user_cmd = (cmd if isinstance(cmd_input, str) else " ".join(shell_cmd)).strip().lower()
+            first = user_cmd.split()[0] if user_cmd.split() else ""
             for d in dangerous:
-                import re as _re
-                if _re.fullmatch(d.replace("*", ".*"), first) or first.startswith(d + " "):
+                pat = d.replace("*", ".*")
+                if re.fullmatch(pat, first) or re.match(pat + r"(\s|$)", user_cmd):
                     return web.json_response({"success": False, "error": "禁止使用危险命令"}, status=400)
             r = await async_run_lxc("attach", ["-n", name, "--"] + shell_cmd, timeout=30)
             return web.json_response({
@@ -2748,7 +3131,9 @@ if HAS_AIOHTTP:
         if action not in valid:
             return web.json_response({"success": False, "error": f"无效操作: {action}"}, status=400)
         settings = load_settings()
-        stop_to = int(settings.get("stop_timeout", "180"))
+        stop_to = parse_int(settings.get("stop_timeout", "180"), 180)
+        if stop_to <= 0:
+            stop_to = 180
         if action == "start":
             r = await async_run_lxc("start", ["-d", "-n", name], timeout=30)
         elif action == "stop":
@@ -2798,20 +3183,23 @@ if HAS_AIOHTTP:
                         await async_run_lxc("stop", ["-n", name, "-k"], timeout=20)
                 except Exception:
                     pass
-                # 删除快照子卷
-                if dataset and ZFS_POOL:
-                    snaps = zfs_list_snapshots(dataset, ZFS_POOL)
-                    for s in snaps:
-                        zfs_delete_snapshot(dataset, s["name"], ZFS_POOL)
-                # 删除 rootfs 子卷（先卸载，再销毁）
-                if dataset:
-                    zfs_unmount_dataset(dataset, ZFS_POOL, force=True)
-                    zfs_destroy_dataset(dataset, ZFS_POOL, recursive=True)
-                # 删除容器 config 目录
-                if os.path.exists(orig_dir):
-                    shutil.rmtree(orig_dir, ignore_errors=True)
-                if os.path.exists(bak_dir):
-                    shutil.rmtree(bak_dir, ignore_errors=True)
+                # 子卷删除/rmtree 在大 rootfs 上要跑很久，放到线程里做，别卡住事件循环
+                def _destroy_storage():
+                    # 删除快照子卷
+                    if dataset and ZFS_POOL:
+                        snaps = zfs_list_snapshots(dataset, ZFS_POOL)
+                        for s in snaps:
+                            zfs_delete_snapshot(dataset, s["name"], ZFS_POOL)
+                    # 删除 rootfs 子卷（先卸载，再销毁）
+                    if dataset:
+                        zfs_unmount_dataset(dataset, ZFS_POOL, force=True)
+                        zfs_destroy_dataset(dataset, ZFS_POOL, recursive=True)
+                    # 删除容器 config 目录
+                    if os.path.exists(orig_dir):
+                        shutil.rmtree(orig_dir, ignore_errors=True)
+                    if os.path.exists(bak_dir):
+                        shutil.rmtree(bak_dir, ignore_errors=True)
+                await async_call(_destroy_storage)
                 # 清理 /var/lib/lxc/ 下的符号链接
                 var_lxc_link = f"/var/lib/lxc/{name}"
                 if os.path.islink(var_lxc_link):
@@ -2820,7 +3208,8 @@ if HAS_AIOHTTP:
                         logger.info("清理残留符号链接 %s", var_lxc_link)
                     except Exception as e:
                         logger.warning("清理符号链接 %s 失败: %s", var_lxc_link, e)
-                _cleanup_ovs_leftover(name)
+                await async_call(_cleanup_ovs_leftover, name)
+                _forget_container_samples(name)
                 logger.info("容器 %s 删除完成", name)
                 return web.json_response({"success": True, "message": f"容器 {name} 已删除（子卷已销毁）"})
             except Exception as e:
@@ -2882,7 +3271,8 @@ if HAS_AIOHTTP:
             extra.append(f"保留 {backup_count} 个备份文件（未删除）")
         if extra:
             msg += "（" + "，".join(extra) + "）"
-        _cleanup_ovs_leftover(name)
+        await async_call(_cleanup_ovs_leftover, name)
+        _forget_container_samples(name)
         logger.info("删除完成: %s", msg)
         return web.json_response({"success": True, "message": msg})
 
@@ -2911,6 +3301,12 @@ if HAS_AIOHTTP:
         except Exception:
             return web.json_response({"success": False, "error": "无效的请求数据"}, status=400)
         updates = body.get("updates", {})
+        if not isinstance(updates, dict):
+            return web.json_response({"success": False, "error": "updates 必须是对象"}, status=400)
+        # 键/值带换行就能在一行里塞进多条配置，绕过下面的黑名单
+        for k, v in updates.items():
+            if any(ch in str(k) + str(v) for ch in ("\n", "\r", "\x00")):
+                return web.json_response({"success": False, "error": "配置键值不能包含换行符"}, status=400)
         config_path = get_container_config_path(name)
         try:
             with open(config_path) as f:
@@ -2925,10 +3321,11 @@ if HAS_AIOHTTP:
         if "lxc.net.0.type" in updates and updates["lxc.net.0.type"] == "macvlan":
             if "lxc.net.0.link" in updates:
                 resolved_link = get_primary_interface()
+                requested_link = updates.get("lxc.net.0.link")
                 updates = dict(updates)  # shallow copy to modify
                 updates["lxc.net.0.link"] = resolved_link
                 logger.info("handle_config_update: macvlan link %s → %s",
-                            updates.get("lxc.net.0.link"), resolved_link)
+                            requested_link, resolved_link)
 
         # 安全关键配置键黑名单：禁止篡改 rootfs、挂载点、安全策略
         _BLOCKED_CONFIG_KEYS = (
@@ -3175,12 +3572,15 @@ if HAS_AIOHTTP:
         if container_is_zfs(name):
             dataset = zfs_container_dataset(name)
             if dataset and ZFS_POOL:
-                snaps = zfs_list_snapshots(dataset, ZFS_POOL)
+                # 每个快照一次 du -sb，放线程里
+                snaps = await async_call(zfs_list_snapshots, dataset, ZFS_POOL)
                 return web.json_response({"success": True, "data": [
                     {"name": s["name"], "created_at": s.get("created_ts", "0"), "used": s.get("used", "0")}
                     for s in snaps
                 ]})
             return web.json_response({"success": True, "data": []})
+        # 非 btrfs 托管容器：没有快照能力，返回空列表（之前这里没有 return，aiohttp 直接 500）
+        return web.json_response({"success": True, "data": []})
 
     async def handle_create_snapshot(request):
         name = request.match_info["name"]
@@ -3208,7 +3608,7 @@ if HAS_AIOHTTP:
         dataset = zfs_container_dataset(name)
         if not dataset:
             return web.json_response({"success": False, "error": "无法获取容器 rootfs 路径"}, status=500)
-        ok, snap_full = zfs_create_snapshot(dataset, snap_suffix, ZFS_POOL)
+        ok, snap_full = await async_call(zfs_create_snapshot, dataset, snap_suffix, ZFS_POOL)
         if not ok:
             return web.json_response({"success": False, "error": "快照创建失败"}, status=500)
         logger.info("快照 %s 创建成功: %s", name, snap_full)
@@ -3228,7 +3628,7 @@ if HAS_AIOHTTP:
         dataset = zfs_container_dataset(name)
         if not dataset:
             return web.json_response({"success": False, "error": "无法获取容器 rootfs 路径"}, status=500)
-        ok = zfs_delete_snapshot(dataset, snap, ZFS_POOL)
+        ok = await async_call(zfs_delete_snapshot, dataset, snap, ZFS_POOL)
         if not ok:
             return web.json_response({"success": False, "error": f"快照 {snap} 删除失败"}, status=500)
         logger.info("快照 %s@%s 删除成功", dataset, snap)
@@ -3255,6 +3655,16 @@ if HAS_AIOHTTP:
         except:
             pass
 
+        # 选 shell：bash 优先，Alpine 之类只有 sh/ash，写死 bash 会直接进不去
+        # （在 fork 之前算好：多线程进程 fork 出的子进程里只应做 exec，避免碰到被其他线程持有的锁）
+        _shell = "/bin/bash"
+        try:
+            _rf = get_container_rootfs(name)
+            if not os.path.exists(os.path.join(_rf, "bin", "bash")):
+                _shell = "/bin/sh" if os.path.exists(os.path.join(_rf, "bin", "sh")) else "/bin/ash"
+        except Exception:
+            _shell = "/bin/sh"
+
         # 创建 PTY
         pid, master_fd = pty.fork()
         if pid == 0:
@@ -3267,14 +3677,6 @@ if HAS_AIOHTTP:
                 fcntl.ioctl(0, termios.TIOCSWINSZ,
                             struct.pack("HHHH", rows, cols, 0, 0))
             except: pass
-            # 选 shell：bash 优先，Alpine 之类只有 sh/ash，写死 bash 会直接进不去
-            _shell = "/bin/bash"
-            try:
-                _rf = get_container_rootfs(name)
-                if not os.path.exists(os.path.join(_rf, "bin", "bash")):
-                    _shell = "/bin/sh" if os.path.exists(os.path.join(_rf, "bin", "sh")) else "/bin/ash"
-            except Exception:
-                _shell = "/bin/sh"
 
             if os.geteuid() == 0:
                 os.execve("/usr/bin/lxc-attach",
@@ -3287,8 +3689,13 @@ if HAS_AIOHTTP:
             os._exit(1)
         else:
             # 父进程：桥接 WebSocket ↔ PTY
+            # 之前用 run_in_executor(os.read) 读 PTY：浏览器关掉 ws 后 ws_to_pty 结束，但 gather 还在等
+            # pty_to_ws，而它卡在 os.read 里直到 shell 退出；SIGKILL 又在 gather 之后才发——
+            # 结果每关一个终端就泄漏一个 executor 线程 + 一个 lxc-attach 进程 + 一个 pty fd，
+            # 线程池耗尽后所有 async_run_lxc 全部排队。改为非阻塞 fd + loop.add_reader，不占线程。
             loop = asyncio.get_event_loop()
             closed = False
+            pty_queue = asyncio.Queue()
 
             def set_size(c, r):
                 try:
@@ -3298,12 +3705,33 @@ if HAS_AIOHTTP:
 
             set_size(cols, rows)
 
+            def _on_pty_readable():
+                try:
+                    data = os.read(master_fd, 4096)
+                except (BlockingIOError, InterruptedError):
+                    return
+                except OSError:
+                    data = b""   # EIO：从端已关闭（shell 退出）
+                if not data:
+                    # EIO/EOF 后 fd 会一直“可读”，不摘掉 reader 事件循环会空转
+                    try: loop.remove_reader(master_fd)
+                    except Exception: pass
+                pty_queue.put_nowait(data)
+
+            reader_added = False
+            try:
+                os.set_blocking(master_fd, False)
+                loop.add_reader(master_fd, _on_pty_readable)
+                reader_added = True
+            except Exception as e:
+                logger.warning("终端 add_reader 失败: %s", e)
+                pty_queue.put_nowait(b"")
+
             async def pty_to_ws():
                 nonlocal closed
-                loop2 = asyncio.get_event_loop()
                 while not closed:
                     try:
-                        data = await loop2.run_in_executor(None, os.read, master_fd, 4096)
+                        data = await pty_queue.get()
                         if not data:
                             break
                         await ws.send_bytes(data)
@@ -3345,6 +3773,8 @@ if HAS_AIOHTTP:
                         closed = True
                         try: await ws.close()
                         except: pass
+                    # 叫醒还在等 PTY 数据的 pty_to_ws，让 gather 能结束
+                    pty_queue.put_nowait(b"")
 
             # 并行读写
             try:
@@ -3353,8 +3783,13 @@ if HAS_AIOHTTP:
                 pass
             finally:
                 closed = True
+                if reader_added:
+                    try: loop.remove_reader(master_fd)
+                    except: pass
                 try:
                     os.kill(pid, signal.SIGKILL)
+                except: pass
+                try:
                     os.waitpid(pid, 0)
                 except: pass
                 try:
@@ -3383,8 +3818,8 @@ if HAS_AIOHTTP:
             try:
                 # Stop 容器
                 await async_run_lxc("stop", ["-n", name], timeout=60)
-                # 回滚（可重复恢复，原快照不丢失）
-                ok = zfs_rollback(dataset, snap, ZFS_POOL)
+                # 回滚（可重复恢复，原快照不丢失）；btrfs 删子卷+快照可能跑很久，放线程
+                ok = await async_call(zfs_rollback, dataset, snap, ZFS_POOL)
                 if not ok:
                     return web.json_response({"success": False, "error": f"快照回滚失败"}, status=500)
                 # 重启容器
@@ -3404,12 +3839,16 @@ if HAS_AIOHTTP:
             body = await request.json()
         except Exception as e:
             return web.json_response({"success": False, "error": f"无效的请求数据: {e}"}, status=400)
-        name = body.get("name", "")
-        template = body.get("template", "sshd")
-        release = body.get("release", "")
-        arch = body.get("arch", "amd64")
+        name = str(body.get("name") or "")
+        template = str(body.get("template") or "sshd")
+        release = str(body.get("release") or "")
+        arch = str(body.get("arch") or "amd64")
         if not name:
             return web.json_response({"success": False, "error": "容器名称不能为空"}, status=400)
+        if not validate_container_name(name):
+            return web.json_response({"success": False, "error": "容器名称格式无效"}, status=400)
+        if not re.match(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]*$", arch) or (release and not re.match(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]*$", release)):
+            return web.json_response({"success": False, "error": "arch/release 格式无效"}, status=400)
 
         # 判断是否需要走本地缓存流程
         distro_map = {
@@ -3466,35 +3905,35 @@ if HAS_AIOHTTP:
                 dir_lxc_args.extend(["--release", release])
             r = await async_run_lxc("create", dir_lxc_args, timeout=600)
             if r["code"] == 0:
-                # 把 rootfs 内容搬进子卷
-                src_rootfs = os.path.join(LXC_PATH, f".{name}.tmp", "rootfs")
-                if os.path.exists(src_rootfs):
-                    # 用 rsync 把下载好的 rootfs 同步进子卷
-                    if os.path.isdir(full_dataset):
-                        rs = subprocess.run(
-                            ["rsync", "-a", src_rootfs + "/", full_dataset + "/"],
-                            capture_output=True, timeout=600
-                        )
-                        if rs.returncode != 0:
-                            logger.warning("rsync 到子卷失败（%s），回退 copytree", rs.returncode)
-                            import shutil as _sh
-                            _sh.copytree(src_rootfs, full_dataset, dirs_exist_ok=True)
-                    else:
-                        import shutil as _sh
-                        _sh.copytree(src_rootfs, tmp_rootfs, dirs_exist_ok=True)
+                def _sync_rootfs():
+                    # 把 rootfs 内容搬进子卷（rsync 几 GB 要很久，放线程里跑）
+                    src_rootfs = os.path.join(LXC_PATH, f".{name}.tmp", "rootfs")
+                    if os.path.exists(src_rootfs):
+                        # 用 rsync 把下载好的 rootfs 同步进子卷
+                        if os.path.isdir(full_dataset):
+                            rs = subprocess.run(
+                                ["rsync", "-a", src_rootfs + "/", full_dataset + "/"],
+                                capture_output=True, timeout=600
+                            )
+                            if rs.returncode != 0:
+                                logger.warning("rsync 到子卷失败（%s），回退 copytree", rs.returncode)
+                                shutil.copytree(src_rootfs, full_dataset, dirs_exist_ok=True)
+                        else:
+                            shutil.copytree(src_rootfs, tmp_rootfs, dirs_exist_ok=True)
+                await async_call(_sync_rootfs)
                 # 清理临时容器
                 await async_run_lxc("destroy", ["-n", f".{name}.tmp", "-f"], timeout=30)
                 shutil.rmtree(tmp_download, ignore_errors=True)
                 logger.info("容器 %s 创建成功（btrfs 子卷）", name)
                 network_type = body.get("network_type") or "bridge"
-                _after_create(name, **_net_params_from_body(body))
+                await async_call(_after_create, name, **_net_params_from_body(body))
                 if body.get("autostart"):
                     set_lxc_autostart(name, 1)
                     write_metadata(name, "container_order", str(body.get("container_order", 0)))
                 return web.json_response({"success": True, "message": f"容器 {name} 创建成功（btrfs 子卷）", "data": {"name": name}})
             else:
                 # 下载失败，销毁子卷
-                zfs_destroy_dataset(dataset, recursive=True)
+                await async_call(zfs_destroy_dataset, dataset, recursive=True)
                 shutil.rmtree(tmp_download, ignore_errors=True)
                 return web.json_response({"success": False, "error": r["stderr"] or "创建失败"}, status=500)
 
@@ -3520,17 +3959,17 @@ if HAS_AIOHTTP:
         tmp_snap = f"_clone_src_{snap_ts}"
         try:
             # 1. 临时快照
-            ok, snap_full = zfs_create_snapshot(src_dataset, tmp_snap, ZFS_POOL)
+            ok, snap_full = await async_call(zfs_create_snapshot, src_dataset, tmp_snap, ZFS_POOL)
             if not ok:
                 return web.json_response({"success": False, "error": "克隆临时快照创建失败"}, status=500)
             # 2. Clone
             new_dataset = f"{ZFS_BASE_DATASET}/{name}"
-            ok2, new_full = zfs_clone(snap_full, new_dataset, ZFS_POOL)
+            ok2, new_full = await async_call(zfs_clone, snap_full, new_dataset, ZFS_POOL)
             if not ok2:
-                zfs_delete_snapshot(src_dataset, tmp_snap, ZFS_POOL)
+                await async_call(zfs_delete_snapshot, src_dataset, tmp_snap, ZFS_POOL)
                 return web.json_response({"success": False, "error": "克隆失败"}, status=500)
             # 3. 删除临时快照
-            zfs_delete_snapshot(src_dataset, tmp_snap, ZFS_POOL)
+            await async_call(zfs_delete_snapshot, src_dataset, tmp_snap, ZFS_POOL)
             # 4. 写 config
             config_path = os.path.join(LXC_PATH, name)
             os.makedirs(config_path, exist_ok=True)
@@ -3544,7 +3983,7 @@ if HAS_AIOHTTP:
                 f.write("lxc.apparmor.allow_nesting = 1\n")
             logger.info("克隆 %s → %s (rootfs=%s)", source, name, new_full)
             network_type = body.get("network_type") or "bridge"
-            write_container_network_config(name)
+            await async_call(write_container_network_config, name)
             write_container_network_config_by_type(name, **_net_params_from_body(body))
             ensure_lxc_symlink(name)
             return web.json_response({"success": True, "message": f"容器 {source} 已克隆为 {name}（子卷克隆）"})
@@ -3590,7 +4029,7 @@ if HAS_AIOHTTP:
 
         try:
             new_dataset = f"{ZFS_BASE_DATASET}/{name}"
-            ok, new_full = zfs_clone(snap_full, new_dataset, ZFS_POOL)
+            ok, new_full = await async_call(zfs_clone, snap_full, new_dataset, ZFS_POOL)
             if not ok:
                 return web.json_response({"success": False, "error": "克隆失败"}, status=500)
             # 写 config
@@ -3606,7 +4045,8 @@ if HAS_AIOHTTP:
                 f.write("lxc.apparmor.allow_nesting = 1\n")
             logger.info("从快照克隆 %s → %s (rootfs=%s)", snap_full, name, new_full)
             network_type = body.get("network_type") or "bridge"
-            _after_create(name, **_net_params_from_body(body))
+            # _after_create 内含 lxc-attach（最多 3×15s），放线程里跑
+            await async_call(_after_create, name, **_net_params_from_body(body))
             return web.json_response({"success": True, "message": f"已从快照 {snapshot} 创建容器 {name}（子卷克隆）"})
         except Exception as e:
             logger.exception("从快照创建容器失败: %s", e)
@@ -3641,7 +4081,9 @@ if HAS_AIOHTTP:
             }, status=409)
 
         # 检查是否有进行中的创建任务
-        if _load_task("create", name):
+        # 只有 running 才算进行中；失败任务文件会残留 30 分钟，不能因此拒绝重试
+        _prev = _load_task("create", name)
+        if _prev and _prev.get("status") == "running":
             return web.json_response({"success": False, "error": "已有该容器的创建任务在进行中"}, status=409)
 
         # 根据格式路由恢复（仅支持 .zfs.xz）
@@ -3678,12 +4120,9 @@ if HAS_AIOHTTP:
                 network_type = body.get("network_type") or "bridge"
                 _after_create(name, **_net_params_from_body(body))
                 # 启动容器
-                _start_result = subprocess.run(
-                    ["lxc-start", "-d", "-n", name],
-                    capture_output=True, text=True, timeout=15
-                )
-                if _start_result.returncode != 0:
-                    logger.warning("创建后启动容器 %s 失败: %s", name, _start_result.stderr)
+                _start_result = run_lxc("start", ["-d", "-n", name], timeout=15)
+                if _start_result["code"] != 0:
+                    logger.warning("创建后启动容器 %s 失败: %s", name, _start_result["stderr"])
                 else:
                     logger.info("创建后容器 %s 已启动", name)
 
@@ -3869,9 +4308,11 @@ if HAS_AIOHTTP:
                         # 尝试 .tar.zst（新格式），回退 .tar.xz
                         tar_name = name.replace(".aplinfo", ".tar.zst")
                         try:
-                            req = urllib.request.urlopen(PROXMOX_MIRROR + tar_name, timeout=5)
-                            if req.getcode() != 200:
-                                raise Exception()
+                            # HEAD 探测并及时关闭；原来 GET 整个 tar 包且不 close，泄漏连接
+                            _hreq = urllib.request.Request(PROXMOX_MIRROR + tar_name, method="HEAD")
+                            with urllib.request.urlopen(_hreq, timeout=5) as req:
+                                if req.getcode() != 200:
+                                    raise Exception()
                         except:
                             tar_name = name.replace(".aplinfo", ".tar.xz")
                         results.append({
@@ -3932,14 +4373,21 @@ if HAS_AIOHTTP:
             if os.path.isfile(dest):
                 return {"ok": True, "msg": "已存在", "path": dest}
             logger.info("下载模板: %s", tar_url)
+            tmp = dest + ".download"
             try:
-                tmp = dest + ".download"
-                urllib.request.urlretrieve(tar_url, tmp)
+                # urlretrieve 没有超时参数：镜像源半路卡住时这个 executor 线程会永久挂起。
+                # timeout 作用于每次 socket 读写（不是总时长），大文件也不受影响。
+                with urllib.request.urlopen(tar_url, timeout=60) as resp, open(tmp, "wb") as out:
+                    shutil.copyfileobj(resp, out, 1024 * 1024)
                 os.rename(tmp, dest)
                 size = os.path.getsize(dest)
                 return {"ok": True, "msg": "下载成功", "path": dest, "size": size}
             except Exception as e:
                 logger.error("下载失败: %s", e)
+                try:
+                    os.unlink(tmp)
+                except Exception:
+                    pass
                 return {"ok": False, "msg": str(e)}
 
         result = await loop.run_in_executor(None, _download)
@@ -4235,12 +4683,9 @@ if HAS_AIOHTTP:
                 ensure_lxc_symlink(name)
 
                 # 7. 启动容器
-                lxc_start = subprocess.run(
-                    ["lxc-start", "-d", "-n", name],
-                    capture_output=True, text=True, timeout=30
-                )
-                if lxc_start.returncode != 0:
-                    logger.warning("容器 %s 启动失败: %s", name, lxc_start.stderr)
+                lxc_start = run_lxc("start", ["-d", "-n", name], timeout=30)
+                if lxc_start["code"] != 0:
+                    logger.warning("容器 %s 启动失败: %s", name, lxc_start["stderr"])
                 else:
                     logger.info("容器 %s 已自动启动", name)
 
@@ -4354,7 +4799,9 @@ if HAS_AIOHTTP:
             body = await request.json() if request.can_read_body else {}
         except Exception:
             body = {}
-        newname = body.get("newname", name)
+        if not isinstance(body, dict):
+            body = {}
+        newname = str(body.get("newname") or name)
         if not validate_container_name(newname):
             return web.json_response({"success": False, "error": "新容器名称格式无效"}, status=400)
         settings = load_settings()
@@ -4372,6 +4819,12 @@ if HAS_AIOHTTP:
         if not os.path.isfile(backup_path):
             return web.json_response({"success": False, "error": f"备份文件未找到: {backup_path}"}, status=404)
 
+        # 检查是否有进行中的恢复任务 —— 必须在销毁原容器之前判断（原来放在后面：先把原容器删了才报 409）；
+        # 已结束（done/error）的任务文件会保留 30 分钟，不应阻止再次恢复
+        _prev = _load_task("restore", newname)
+        if _prev and _prev.get("status") == "running":
+            return web.json_response({"success": False, "error": "已有该容器的恢复任务在进行中"}, status=409)
+
         target_dir = os.path.join(LXC_PATH, newname)
         if os.path.isdir(target_dir):
             await async_run_lxc("stop", ["-n", newname], timeout=15)
@@ -4386,10 +4839,6 @@ if HAS_AIOHTTP:
                 if os.path.isdir(bak_dir) and not os.path.isdir(target_dir):
                     os.rename(bak_dir, target_dir)
                 return web.json_response({"success": False, "error": f"无法移除原有容器: {e}"}, status=500)
-
-        # 检查是否有进行中的恢复任务
-        if _load_task("restore", newname):
-            return web.json_response({"success": False, "error": "已有该容器的恢复任务在进行中"}, status=409)
 
         # 写初始任务文件
         total_size = 0
@@ -4422,12 +4871,9 @@ if HAS_AIOHTTP:
                 network_type = body.get("network_type") or "bridge"
                 _after_create(newname, network_type)
                 # 启动容器
-                _start_result = subprocess.run(
-                    ["lxc-start", "-d", "-n", newname],
-                    capture_output=True, text=True, timeout=15
-                )
-                if _start_result.returncode != 0:
-                    logger.warning("恢复后启动容器 %s 失败: %s", newname, _start_result.stderr)
+                _start_result = run_lxc("start", ["-d", "-n", newname], timeout=15)
+                if _start_result["code"] != 0:
+                    logger.warning("恢复后启动容器 %s 失败: %s", newname, _start_result["stderr"])
                 else:
                     logger.info("恢复后容器 %s 已启动", newname)
 
@@ -4522,6 +4968,9 @@ if HAS_AIOHTTP:
                 await loop.run_in_executor(None, _stop_containers_under_path, lxc_path)
                 logger.info("恢复出厂设置：所有容器已停止")
 
+            # 先删镜像：否则下次启动会把刚重置的设置从镜像恢复回来
+            if _is_root():
+                _hostenv.remove_settings_mirror()
             if os.path.isfile(SETTINGS_FILE):
                 os.remove(SETTINGS_FILE)
                 logger.info("配置文件已删除: %s", SETTINGS_FILE)
@@ -4536,6 +4985,8 @@ if HAS_AIOHTTP:
             body = await request.json()
         except Exception as e:
             return web.json_response({"success": False, "error": f"无效的数据: {e}"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"success": False, "error": "设置必须是 JSON 对象"}, status=400)
 
         s = load_settings()
         app_dirs = [APP_ROOT, os.path.dirname(SETTINGS_FILE), "/var/apps/lxcmanager"]
@@ -4546,6 +4997,9 @@ if HAS_AIOHTTP:
             path = body.get(key, s.get(key))
             if not isinstance(path, str) or not os.path.isabs(path) or any(c in path for c in "\r\n\0"):
                 return web.json_response({"success": False, "error": f"{key} 必须是有效的绝对路径"}, status=400)
+            if key in body:
+                # 去掉末尾斜杠、重复斜杠等，保持规范形式（设置镜像只接受 normpath 后不变的路径）
+                body[key] = path = os.path.normpath(path)
             resolved = os.path.realpath(path)
             if any(resolved == app or resolved.startswith(app.rstrip("/") + "/") for app in app_dirs) or re.match(
                 r"^/(?:vol[0-9]+|usr/local/apps)/@app(?:conf|data|home|temp|meta|center)/lxcmanager(?:/|$)", resolved
@@ -4582,7 +5036,8 @@ if HAS_AIOHTTP:
             old_lxc_path = s.get("lxc_path", "")
             detect_zfs_pool(new_pool)
             logger.info("存储卷已切换: %s → %s", old_pool or "(空)", new_pool)
-            cleanup_old_pool_datasets(old_pool, old_lxc_path)
+            # 内部会逐个 lxc-stop 旧路径下的容器（每个最多 30s），不能在事件循环里跑
+            await async_call(cleanup_old_pool_datasets, old_pool, old_lxc_path)
 
         # 保存设置
         s = save_settings(body)
@@ -4590,7 +5045,8 @@ if HAS_AIOHTTP:
         # 同步全局路径变量（确保当前请求用到新路径）
         LXC_PATH = s.get("lxc_path", LXC_PATH)
         # 确保存储目录与顶层子卷存在
-        ensure_storage(
+        await async_call(
+            ensure_storage,
             pool=s.get("zfs_pool"),
             lxc_path=s.get("lxc_path"),
             backup_path=s.get("backup_path"),
@@ -4624,14 +5080,50 @@ if HAS_AIOHTTP:
             data["lxc_version"] = ver_r["stdout"].strip()
         return web.json_response({"success": True, "data": data})
 
+    # ── 宿主 LXC 软件包版本 / 升级 ──
+    async def handle_lxc_version(request):
+        """GET /api/system/lxc-version[?refresh=1] — 已装/候选版本；refresh=1 先 apt-get update"""
+        refresh = request.query.get("refresh", "") in ("1", "true", "yes")
+        try:
+            data = await async_call(_lxc_package_versions, refresh)
+        except Exception as e:
+            logger.exception("查询 LXC 版本失败: %s", e)
+            return web.json_response({"success": False, "error": f"查询 LXC 版本失败: {e}"}, status=500)
+        return web.json_response({"success": True, "data": data})
+
+    async def handle_lxc_upgrade(request):
+        """POST /api/system/lxc-upgrade — 后台执行 apt-get install --only-upgrade"""
+        try:
+            started = start_lxc_upgrade()
+        except Exception as e:
+            return web.json_response({"success": False, "error": f"启动升级失败: {e}"}, status=500)
+        if not started:
+            return web.json_response({"success": False, "error": "已有 LXC 升级任务在进行中"}, status=409)
+        logger.info("开始升级宿主 LXC 软件包")
+        return web.json_response({"success": True, "message": "LXC 升级已开始"}, status=202)
+
+    async def handle_lxc_upgrade_progress(request):
+        """GET /api/system/lxc-upgrade/progress — 读任务文件"""
+        task = _load_task("sysupgrade", "lxc")
+        if not task:
+            return web.json_response({"success": True, "data": {
+                "status": "idle", "msg": "没有升级任务", "log": [], "running": _lxc_upgrade_running}})
+        if task.get("status") == "running" and not _lxc_upgrade_running:
+            # 任务文件说在跑，但本进程里没有升级线程：后端中途重启过，apt 结果未知
+            task["status"] = "error"
+            task["msg"] = "后端在升级过程中重启，升级结果未知，请点击「检查更新」确认当前版本"
+        task["running"] = _lxc_upgrade_running
+        return web.json_response({"success": True, "data": task})
+
     # ── Logs handler ──
     async def handle_logs(request):
         """返回日志文件内容（支持轮转的日志）"""
         # 优先读主日志文件，不存在则尝试最新的轮转备份
+        # 顺序：主日志 → .1（最新的轮转）→ .2 …（原来这里 reverse() 了，结果一旦发生过轮转，
+        # 页面显示的永远是最旧的 .N 文件）
         candidates = [LOG_FILE]
         for i in range(1, LOG_BACKUP_COUNT + 1):
             candidates.append(f"{LOG_FILE}.{i}")
-        candidates.reverse()  # 最新的备份放前面
 
         for candidate in candidates:
             # 安全校验：normpath 后必须在允许的日志目录下，防止路径穿越
@@ -4655,6 +5147,8 @@ if HAS_AIOHTTP:
         api_routes = [
             # Specific routes FIRST (before generic {action})
             ("GET", "/api/lxc/list", handle_list),
+            # 必须注册在 /api/lxc/{name} 之前（aiohttp 按注册顺序匹配）
+            ("GET", "/api/lxc/metrics", handle_metrics_all),
             ("GET", "/api/lxc/templates", handle_templates),
             ("GET", "/api/lxc/templates/{distro}/versions", handle_template_versions),
             # Proxmox 模板源
@@ -4680,7 +5174,6 @@ if HAS_AIOHTTP:
             ("DELETE", "/api/lxc/{name}/backup/{file}", handle_delete_backup),
             ("POST", "/api/lxc/{name}/backup/{file}/restore", handle_restore_backup),
             ("GET", "/api/lxc/{name}/restore/{file}/progress", handle_restore_progress),
-            ("POST", "/api/lxc/create/from-backup", handle_create_from_backup),
             ("GET", "/api/lxc/create/{name}/progress", handle_create_progress),
             ("POST", "/api/lxc/{name}/migrate", handle_migrate),
             ("PUT", "/api/lxc/{name}/description", handle_set_description),
@@ -4708,6 +5201,10 @@ if HAS_AIOHTTP:
             ("GET", "/api/cpus", handle_cpus),
             ("GET", "/api/stats", handle_stats),
             ("GET", "/api/logs", handle_logs),
+            # 宿主 LXC 软件包查看 / 升级
+            ("GET", "/api/system/lxc-version", handle_lxc_version),
+            ("POST", "/api/system/lxc-upgrade", handle_lxc_upgrade),
+            ("GET", "/api/system/lxc-upgrade/progress", handle_lxc_upgrade_progress),
         ]
         for method, path, handler in api_routes:
             app.router.add_route(method, path, handler)
@@ -4731,6 +5228,10 @@ def main():
         detect_zfs_pool(_CFG_POOL)
     except Exception as e:
         logger.warning("存储后端探测失败: %s", e)
+    try:
+        sync_settings_mirror()
+    except Exception as e:
+        logger.warning("同步设置镜像失败: %s", e)
 
     if HAS_AIOHTTP:
         server_app = web.Application()

@@ -102,6 +102,11 @@ elif [[ -e /etc/sudoers.d/lxcmanager || -L /etc/sudoers.d/lxcmanager ]]; then
 fi
 rm -f -- /var/log/apps/lxcmanager-backend.log /var/log/apps/lxcmanager-backend.log.{1,2,3,4,5}
 rm -rf --one-file-system -- /tmp/lxcmanager_tasks
+# 设置镜像 /var/lib/lxcmanager：手动 fpk 升级（卸载 + 安装，不弹卸载向导）与“仅卸载管理器”两种方式都保留，
+# 重装/升级后据此找回设置；只有明确选择“清理本应用安装的 LXC 环境”时才删除。
+if [[ ${wizard_uninstall_mode:-keep_running} == remove_environment ]]; then
+    rm -rf --one-file-system -- /var/lib/lxcmanager
+fi
 # Clean files used by older builds only when there is no separate fnlxc installation.
 if [[ ! -e /var/apps/fnlxc && ! -d /usr/local/apps/@appcenter/fnlxc ]]; then
     if owned_sudoers /etc/sudoers.d/lxc lxc '# FnLxc: allow lxc user to manage containers'; then

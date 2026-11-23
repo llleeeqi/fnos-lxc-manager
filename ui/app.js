@@ -8,6 +8,8 @@ let activeCreateTab = 'local';
 let confirmCallback = null, confirmFocus = null, promptCallback = null;
 let autoRefresh = null;
 let filterState = ''; // '' | 'running' | 'stopped' | 'frozen'
+let appVersion = '';  // 来自 /api/version（后端读 app/.version）
+let lxcUpgradeTimer = null, lxcVersionInfo = null;
 
 // ═══════════ API ═══════════
 async function api(method, path, body, signal) {
@@ -141,7 +143,7 @@ function switchTab(name) {
   });
   document.querySelectorAll('.tab-content').forEach(tab => tab.classList.toggle('active', tab.id === `tab-${name}`));
   document.querySelector('.main-content').scrollTop = 0;
-  restartContainerMetrics();
+  syncMetricsView();
   if (name === 'containers') loadContainers();
   else if (name === 'dashboard') loadDashboard();
   else if (name === 'templates') { showProxmoxTemplates(); showCachedTemplates(); }
@@ -157,6 +159,7 @@ async function loadDashboard() {
   const generation = ++dashboardGeneration;
   const cpus = sys('/cpus').catch(() => null);
   const ifaces = sys('/interfaces').catch(() => null);
+  const version = appVersion ? Promise.resolve(null) : sys('/version').catch(() => null);
   try {
     const { data: d } = await sys('/stats');
     if (generation !== dashboardGeneration) return;
@@ -177,18 +180,33 @@ async function loadDashboard() {
         <div class="section-heading"><h3>系统信息</h3><button class="icon-btn" title="打开设置" aria-label="打开设置" onclick="switchTab('settings')">${iconMarkup('settings')}</button></div>
         <dl class="overview-meta">
           <div><dt>容器存储</dt><dd title="${escAttr(esc(d.lxc_path || ''))}">${esc(d.lxc_path || '—')}</dd></div>
-          <div><dt>LXC 版本</dt><dd>${esc(d.lxc_version || '—')}</dd></div>
+          <div><dt>LXC 版本</dt><dd style="display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-end;gap:6px">
+            <span>${esc(d.lxc_version || '—')}</span>
+            <span id="lxc-update-area" class="text-muted"></span>
+            <button type="button" class="btn btn-sm btn-secondary" id="lxc-check-btn" onclick="checkLxcUpdate(true)">检查更新</button>
+          </dd></div>
+          <div><dt>应用版本</dt><dd id="overview-app-version">${appVersion ? esc('v' + appVersion) : '—'}</dd></div>
           <div><dt>CPU</dt><dd id="overview-cpus">—</dd></div>
           <div><dt>网络接口</dt><dd id="overview-interfaces">—</dd></div>
           <div><dt>数据保护</dt><dd>${d.snapshots} 个快照 · ${d.backups} 份备份</dd></div>
         </dl>
       </section>`;
     document.getElementById('header-stats').textContent = `${d.running} / ${d.total} 运行`;
+    // 已查过版本（或升级进行中）时，仪表盘重绘后把上次结果放回去；不在这里自动 apt 查询
+    if (lxcVersionInfo) renderLxcUpdateArea(lxcVersionInfo);
     cpus.then(r => {
       if (r?.data && generation === dashboardGeneration) document.getElementById('overview-cpus').textContent = `${r.data.cores} 核 · ${r.data.count} 线程`;
     });
     ifaces.then(r => {
       if (r?.data && generation === dashboardGeneration) document.getElementById('overview-interfaces').innerHTML = renderIfaceSummary(r.data);
+    });
+    version.then(r => {
+      // 版本号唯一来源：manifest → build.sh 写 app/.version → 后端 /api/version；前端不写死兜底值
+      const ver = r && (r.data || r.version);
+      if (!ver) return;
+      appVersion = String(ver);
+      const el = document.getElementById('overview-app-version');
+      if (el && generation === dashboardGeneration) el.textContent = 'v' + appVersion;
     });
   } catch (e) {
     if (generation !== dashboardGeneration) return;
@@ -198,6 +216,124 @@ async function loadDashboard() {
 
 function iconMarkup(name) {
   return `<svg class="ui-icon" aria-hidden="true"><use href="#i-${name}"/></svg>`;
+}
+
+// ═══════════ 宿主 LXC 软件包：检查更新 / 升级 ═══════════
+function renderLxcUpdateArea(d) {
+  const area = document.getElementById('lxc-update-area');
+  if (!area) return;
+  const pkgTip = (d.packages || [])
+    .map(p => `${p.name}: ${p.installed || '未安装'}${p.upgradable ? ' → ' + p.candidate : ''}`).join('\n');
+  if (d.upgrade_running) {
+    area.innerHTML = `<span class="badge">升级进行中</span>
+      <button type="button" class="btn btn-sm btn-secondary" onclick="openLxcUpgradeModal()">查看进度</button>`;
+  } else if (d.upgradable) {
+    area.innerHTML = `<span title="${escAttr(esc(pkgTip))}">可更新到 <b>${esc(d.candidate || '新版本')}</b></span>
+      <button type="button" class="btn btn-sm btn-warning" onclick="upgradeLxc()">更新 LXC</button>`;
+  } else {
+    area.innerHTML = `<span title="${escAttr(esc(pkgTip))}">已是最新${d.installed ? '（' + esc(d.installed) + '）' : ''}</span>`;
+  }
+}
+
+async function checkLxcUpdate(refresh) {
+  const btn = document.getElementById('lxc-check-btn');
+  if (btn) { btn.disabled = true; btn.textContent = refresh ? '检查中…' : '读取中…'; }
+  try {
+    const r = await sys('/system/lxc-version' + (refresh ? '?refresh=1' : ''));
+    lxcVersionInfo = r.data || {};
+    if (lxcVersionInfo.refresh_error) toast('apt-get update 失败，结果可能不是最新: ' + lxcVersionInfo.refresh_error, 'warning');
+    renderLxcUpdateArea(lxcVersionInfo);
+  } catch (e) {
+    toast('检查 LXC 更新失败: ' + e.message, 'error');
+  } finally {
+    const current = document.getElementById('lxc-check-btn');
+    if (current) { current.disabled = false; current.textContent = '检查更新'; }
+  }
+}
+
+function upgradeLxc() {
+  const d = lxcVersionInfo || {};
+  const n = d.running_containers || 0;
+  const runTip = n > 0
+    ? `当前有 ${n} 个容器正在运行，建议先停止它们再升级（升级 liblxc / lxcfs 期间运行中的容器可能受影响，lxc-attach 等新操作会使用新库）。`
+    : '当前没有运行中的容器。';
+  confirm(`将通过 apt 升级宿主机的 LXC 软件包（lxc、lxc-templates、lxcfs、liblxc1 等）到 ${d.candidate || '仓库最新版'}，完成后会按新版 lxc-download 重新生成镜像源专用模板。${runTip} 若这些包是安装本应用时自动装上的，升级后卸载时将无法再自动清理 LXC 环境。确定继续？`, async () => {
+    try {
+      await sys('/system/lxc-upgrade', 'POST');
+      toast('LXC 升级已开始', 'info');
+    } catch (e) {
+      // 409：已有任务在跑，直接打开进度看
+      toast(e.message, 'warning');
+    }
+    openLxcUpgradeModal();
+  }, { title: '升级宿主 LXC', action: '开始升级' });
+}
+
+function openLxcUpgradeModal() {
+  let m = document.getElementById('lxc-upgrade-modal');
+  if (!m) {
+    m = document.createElement('div');
+    m.id = 'lxc-upgrade-modal';
+    m.className = 'modal';
+    m.setAttribute('onclick', 'if(event.target===this)closeLxcUpgradeModal()');
+    m.innerHTML = `
+      <div class="modal-content modal-lg" role="dialog" aria-modal="true" aria-labelledby="lxc-upgrade-title">
+        <div class="modal-header">
+          <h3 id="lxc-upgrade-title">升级 LXC 软件包</h3>
+          <button type="button" class="modal-close" aria-label="关闭" onclick="closeLxcUpgradeModal()">×</button>
+        </div>
+        <div class="modal-body">
+          <p id="lxc-upgrade-status" class="text-muted" style="margin:0 0 10px">正在获取进度…</p>
+          <pre id="lxc-upgrade-log" class="log-pre" style="height:50vh;border-radius:8px"></pre>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-secondary" onclick="closeLxcUpgradeModal()">关闭（后台继续）</button>
+        </div>
+      </div>`;
+    document.body.appendChild(m);
+  }
+  document.getElementById('lxc-upgrade-log').textContent = '';
+  m.classList.add('active');
+  if (lxcUpgradeTimer) clearTimeout(lxcUpgradeTimer);
+  pollLxcUpgrade();
+}
+
+function closeLxcUpgradeModal() {
+  if (lxcUpgradeTimer) { clearTimeout(lxcUpgradeTimer); lxcUpgradeTimer = null; }
+  const m = document.getElementById('lxc-upgrade-modal');
+  if (m) m.classList.remove('active');
+}
+
+async function pollLxcUpgrade() {
+  lxcUpgradeTimer = null;
+  const m = document.getElementById('lxc-upgrade-modal');
+  if (!m || !m.classList.contains('active')) return;
+  let t = null;
+  try {
+    const r = await sys('/system/lxc-upgrade/progress');
+    t = r.data || {};
+  } catch (e) {
+    document.getElementById('lxc-upgrade-status').textContent = '读取进度失败: ' + e.message + '（稍后重试）';
+  }
+  if (t) {
+    const pre = document.getElementById('lxc-upgrade-log');
+    const atBottom = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 30;
+    pre.textContent = (t.log || []).join('\n');   // textContent，无需转义
+    if (atBottom) pre.scrollTop = pre.scrollHeight;
+    const st = document.getElementById('lxc-upgrade-status');
+    st.textContent = t.msg || t.status || '';
+    if (t.status === 'done' || t.status === 'error' || t.status === 'idle') {
+      if (t.status === 'done') toast('LXC 升级完成', 'success');
+      else if (t.status === 'error') toast(t.msg || 'LXC 升级失败', 'error');
+      // 完成后刷新仪表盘与版本信息（不再 apt-get update）
+      if (t.status !== 'idle') {
+        await loadDashboard();
+        checkLxcUpdate(false);
+      }
+      return;
+    }
+  }
+  if (m.classList.contains('active')) lxcUpgradeTimer = setTimeout(pollLxcUpgrade, 1500);
 }
 
 /**
@@ -264,20 +400,39 @@ async function refreshContainerPage() {
 // ═══════════ Live performance ═══════════
 
 const METRICS_INTERVAL = 1000;
-const METRICS_WINDOW = 60000;
+const METRICS_WINDOW = 300000;                       // 5 分钟
+const METRICS_MAX_POINTS = METRICS_WINDOW / METRICS_INTERVAL + 1;
 const METRIC_CHARTS = [
   { title: 'CPU 使用率', format: n => n.toFixed(1) + '%', max: 100, lines: [['cpu', '当前']] },
   { title: '内存用量', format: fmtBytes, min: 1024**2, lines: [['memory', '当前']] },
   { title: '网络实时状态', format: fmtRate, min: 1024, wide: true, lines: [['tx', '↑ 上传'], ['rx', '↓ 下载']] },
   { title: '存储读写', format: fmtRate, min: 1024, wide: true, lines: [['read', '读取'], ['write', '写入']] }
 ];
-let metricsTimer = null, metricsRequest = null, metricsPrevious = null, metricsSamples = [];
+// 按容器分缓冲：name → { samples, previous, state, updated }。
+// 只有「关闭监控」（且详情页没在看监控）或页面卸载才清空；切容器 / 切页面只切换渲染哪一份。
+const metricsBuffers = new Map();
+let metricsStates = new Map();                        // 最近一次批量采样里全部容器的状态
+let metricsTimer = null, metricsRequest = null, metricsError = false;
 
+function metricsEnabled() {
+  return !document.getElementById('container-metrics').hidden;
+}
+
+function detailMetricsPanel() {
+  return detailOpen ? document.getElementById('detail-metrics') : null;
+}
+
+// 采样循环是否需要运行：仪表盘开了监控，或详情页正停在「信息监控」
+function metricsWanted() {
+  return metricsEnabled() || Boolean(detailMetricsPanel());
+}
+
+// 当前可见、需要重绘的面板（后台标签页 / 终端打开时不画，但照常采样）
 function activeMetricsPanel() {
   if (document.hidden || document.getElementById('terminal-modal').classList.contains('active')) return null;
-  if (detailOpen) return document.getElementById('detail-metrics');
+  if (detailOpen) return detailMetricsPanel();
   const panel = document.getElementById('container-metrics');
-  return !panel.hidden && document.getElementById('tab-dashboard').classList.contains('active') ? panel : null;
+  return metricsEnabled() && document.getElementById('tab-dashboard').classList.contains('active') ? panel : null;
 }
 
 function toggleContainerMetrics() {
@@ -286,83 +441,143 @@ function toggleContainerMetrics() {
   panel.hidden = !panel.hidden;
   button.setAttribute('aria-expanded', String(!panel.hidden));
   button.querySelector('span').textContent = panel.hidden ? '开启监控' : '关闭监控';
-  restartContainerMetrics();
+  if (panel.hidden) clearMetricsData();
+  syncMetricsView();
   if (!panel.hidden && !containerListLoaded) loadContainers(true);
 }
 
+function metricsContainerNames() {
+  const names = containerListLoaded ? containers.map(c => c.name) : [];
+  for (const name of metricsStates.keys()) if (!names.includes(name)) names.push(name);
+  return names;
+}
+
 function syncMetricsContainers() {
+  // 列表里已消失、最近一次采样也没有的容器 = 已删除，丢掉它的缓冲
+  if (containerListLoaded) {
+    const listed = new Set(containers.map(c => c.name));
+    for (const name of metricsBuffers.keys()) if (!listed.has(name) && !metricsStates.has(name)) metricsBuffers.delete(name);
+  }
   const select = document.getElementById('metrics-container');
   const previous = select.value;
-  if (containers.length === select.options.length && containers.every((c, i) => c.name === select.options[i].value)) {
-    if (!previous && activeMetricsPanel()?.id === 'container-metrics') restartContainerMetrics();
-    return;
+  const names = metricsContainerNames();
+  if (names.length !== select.options.length || names.some((name, i) => name !== select.options[i].value)) {
+    select.replaceChildren(...names.map(name => new Option(name, name)));
+    const running = name => (containers.find(c => c.name === name)?.state || metricsStates.get(name)) === 'running';
+    select.value = names.includes(previous) ? previous : (names.find(running) || names[0] || '');
   }
-  select.replaceChildren(...containers.map(c => new Option(c.name, c.name)));
-  select.value = containers.some(c => c.name === previous) ? previous :
-    (containers.find(c => c.state === 'running') || containers[0])?.name || '';
-  if (activeMetricsPanel()?.id === 'container-metrics' && previous !== select.value) restartContainerMetrics();
+  if (select.value !== previous) renderActiveMetrics();
 }
 
-function stopContainerMetrics() {
+function clearMetricsData() {
+  metricsBuffers.clear();
+  metricsStates = new Map();
+  metricsError = false;
+}
+
+function stopMetricsLoop() {
   clearTimeout(metricsTimer);
+  metricsTimer = null;
   metricsRequest?.abort();
-  metricsRequest = metricsPrevious = null;
-  metricsSamples = [];
+  metricsRequest = null;
 }
 
-function restartContainerMetrics() {
-  stopContainerMetrics();
-  const panel = activeMetricsPanel();
-  if (!panel) return;
-  const name = panel.id === 'detail-metrics' ? currentContainer : document.getElementById('metrics-container').value;
-  panel.querySelector('.metrics-status').textContent = name ? '正在采样…' :
-    (containerListLoaded ? '暂无可监控的容器' : '正在读取容器…');
-  renderMetricCharts(panel);
-  if (name) sampleContainerMetrics(panel, name);
+// 统一入口：按需启动/停止唯一的采样循环，并重绘当前可见面板。
+// 循环只有两种“在跑”的状态：有一个请求在途（metricsRequest），或已排好下一次（metricsTimer），二者互斥。
+function syncMetricsView() {
+  if (!metricsWanted()) {
+    stopMetricsLoop();
+    // 监控已关，仅为详情页临时采的数据也随之丢弃
+    clearMetricsData();
+  } else if (!metricsTimer && !metricsRequest) {
+    sampleAllMetrics();
+  }
+  renderActiveMetrics();
 }
 
-async function sampleContainerMetrics(panel, name) {
-  if (activeMetricsPanel() !== panel) return;
+function ingestMetrics(data) {
+  const time = Date.now();
+  const states = new Map(Object.entries(data.states || {}));
+  const samples = data.containers || {};
+  for (const name of metricsBuffers.keys()) if (!states.has(name)) metricsBuffers.delete(name);   // 已删除
+  for (const [name, state] of states) {
+    const sample = samples[name];
+    let buffer = metricsBuffers.get(name);
+    if (!sample) {
+      // 停止的容器：保留历史，不再出点；下次启动 pid 变化，速率会从第二个点重新算
+      if (buffer) { buffer.state = state; buffer.previous = null; }
+      continue;
+    }
+    if (!buffer) metricsBuffers.set(name, buffer = { samples: [], previous: null, state, updated: 0 });
+    const previous = buffer.previous;
+    const elapsed = sample.sampled_at - previous?.sampled_at;
+    const rate = key => {
+      if (!sample.pid || previous?.pid !== sample.pid || elapsed <= 0 || elapsed > 3 ||
+          !Number.isFinite(sample[key]) || !Number.isFinite(previous?.[key]) || sample[key] < previous[key]) return null;
+      return (sample[key] - previous[key]) / elapsed;
+    };
+    const cpu = rate('cpu_usec');
+    buffer.samples.push({ time, cpu: cpu === null ? null : Math.min(100, cpu / (sample.cpu_cores || 1) / 10000),
+      memory: sample.memory, rx: rate('rx'), tx: rate('tx'), read: rate('read'), write: rate('write') });
+    const start = buffer.samples.findIndex(point => point.time >= time - METRICS_WINDOW);
+    if (start > 0) buffer.samples.splice(0, start);
+    if (buffer.samples.length > METRICS_MAX_POINTS) buffer.samples.splice(0, buffer.samples.length - METRICS_MAX_POINTS);
+    buffer.previous = sample;
+    buffer.state = sample.state;
+    buffer.updated = time;
+  }
+  metricsStates = states;
+}
+
+async function sampleAllMetrics() {
+  metricsTimer = null;
+  if (!metricsWanted()) return;
   const request = new AbortController();
   const started = performance.now();
   metricsRequest = request;
-  const status = panel.querySelector('.metrics-status');
   try {
-    const { data } = await api('GET', `${API}/${encodeURIComponent(name)}/metrics`, undefined, request.signal);
-    if (request !== metricsRequest || activeMetricsPanel() !== panel) return;
-    const previous = metricsPrevious;
-    const elapsed = data.sampled_at - previous?.sampled_at;
-    function rate(key) {
-      if (!data.pid || previous?.pid !== data.pid || elapsed <= 0 || elapsed > 3 ||
-          !Number.isFinite(data[key]) || !Number.isFinite(previous?.[key]) || data[key] < previous[key]) return null;
-      return (data[key] - previous[key]) / elapsed;
-    }
-    const cpu = rate('cpu_usec');
-    const time = Date.now();
-    metricsSamples.push({ time, cpu: cpu === null ? null : Math.min(100, cpu / (data.cpu_cores || 1) / 10000),
-      memory: data.memory, rx: rate('rx'), tx: rate('tx'), read: rate('read'), write: rate('write') });
-    metricsSamples = metricsSamples.filter(point => point.time >= time - METRICS_WINDOW).slice(-61);
-    metricsPrevious = data;
-    status.textContent = ['running', 'frozen'].includes(data.state)
-      ? `实时 · ${new Date(time).toLocaleTimeString('zh-CN', { hour12: false })} 更新`
-      : '容器未运行，等待启动';
-    if (panel.id === 'detail-metrics' && detailContainer?.state !== data.state) updateDetailSummary({ ...detailContainer, state: data.state });
-    renderMetricCharts(panel);
-  } catch (e) {
+    const { data } = await api('GET', `${API}/metrics`, undefined, request.signal);
     if (request !== metricsRequest) return;
-    metricsPrevious = null;
-    status.textContent = '采样失败，正在重试';
+    ingestMetrics(data || {});
+    metricsError = false;
+    syncMetricsContainers();
+  } catch (e) {
+    if (request !== metricsRequest || e.name === 'AbortError') return;
+    metricsError = true;
+    for (const buffer of metricsBuffers.values()) buffer.previous = null;
   } finally {
-    if (request === metricsRequest && activeMetricsPanel() === panel) {
-      metricsTimer = setTimeout(() => sampleContainerMetrics(panel, name), Math.max(0, METRICS_INTERVAL - (performance.now() - started)));
+    if (request === metricsRequest) {
+      metricsRequest = null;
+      // 关闭监控时 stopMetricsLoop 已把 metricsRequest 置空，走不到这里，不会再排下一次
+      if (metricsWanted()) metricsTimer = setTimeout(sampleAllMetrics, Math.max(0, METRICS_INTERVAL - (performance.now() - started)));
+      renderActiveMetrics();
     }
   }
 }
 
-function renderMetricCharts(panel) {
-  const latest = metricsSamples.at(-1);
+function renderActiveMetrics() {
+  const panel = activeMetricsPanel();
+  if (!panel) return;
+  const name = panel.id === 'detail-metrics' ? currentContainer : document.getElementById('metrics-container').value;
+  const buffer = name ? metricsBuffers.get(name) : null;
+  const state = buffer?.state || metricsStates.get(name) || (panel.id === 'detail-metrics' ? detailContainer?.state : '');
+  const status = panel.querySelector('.metrics-status');
+  if (!name) status.textContent = containerListLoaded || metricsStates.size ? '暂无可监控的容器' : '正在读取容器…';
+  else if (metricsError) status.textContent = '采样失败，正在重试';
+  else if (state && !['running', 'frozen'].includes(state)) status.textContent = '容器未运行，等待启动';
+  else if (buffer?.updated) status.textContent = `实时 · ${new Date(buffer.updated).toLocaleTimeString('zh-CN', { hour12: false })} 更新`;
+  else status.textContent = '正在采样…';
+  if (panel.id === 'detail-metrics' && state && detailContainer && detailContainer.state !== state) {
+    updateDetailSummary({ ...detailContainer, state });
+  }
+  renderMetricCharts(panel, buffer?.samples || []);
+}
+
+function renderMetricCharts(panel, samples) {
+  const latest = samples.at(-1);
   const end = latest?.time ?? Date.now();
-  const range = Math.min(METRICS_WINDOW, Math.max(10000, Math.ceil((end - (metricsSamples[0]?.time ?? end)) / 10000) * 10000));
+  // 横轴按 30 秒取整：30、60 … 300 秒前
+  const range = Math.min(METRICS_WINDOW, Math.max(30000, Math.ceil((end - (samples[0]?.time ?? end)) / 30000) * 30000));
   const formatValue = (value, format) => {
     if (!Number.isFinite(value)) return '—';
     if (value === 0 && format === fmtRate) return '0 B/s';
@@ -370,13 +585,13 @@ function renderMetricCharts(panel) {
     return format(value);
   };
   panel.querySelector('.metrics-grid').innerHTML = METRIC_CHARTS.map(chart => {
-    const max = chart.max || Math.max(chart.min, ...metricsSamples.flatMap(p => chart.lines.map(([key]) => p[key] || 0)));
+    const max = chart.max || Math.max(chart.min, ...samples.flatMap(p => chart.lines.map(([key]) => p[key] || 0)));
     const legends = chart.lines.map(([key, label], i) =>
       `<span class="metric-tone-${i}"><i></i>${label} <strong>${formatValue(latest?.[key], chart.format)}</strong></span>`).join('');
     const traces = chart.lines.map(([key], i) => {
       const segments = [];
       let points = [], previousTime = null;
-      for (const sample of metricsSamples) {
+      for (const sample of samples) {
         if (!Number.isFinite(sample[key]) || (previousTime !== null && sample.time - previousTime > 3000)) {
           if (points.length) segments.push(points);
           points = [];
@@ -409,7 +624,10 @@ function renderMetricCharts(panel) {
   }).join('');
 }
 
-document.addEventListener('visibilitychange', restartContainerMetrics);
+// 后台标签页继续采样（浏览器会节流定时器，图上出现断口由 >3s 断段逻辑处理）；回到前台时立即重绘
+document.addEventListener('visibilitychange', syncMetricsView);
+window.addEventListener('pagehide', () => { stopMetricsLoop(); clearMetricsData(); });
+window.addEventListener('pageshow', e => { if (e.persisted) syncMetricsView(); });   // 从 bfcache 恢复
 
 function updateContainerCards() {
   const byName = new Map(containers.map(c => [c.name, c]));
@@ -714,7 +932,7 @@ async function openTerminal(name) {
   terminalName = name;
   document.getElementById('terminal-title').textContent = '终端: ' + name;
   terminalPanel.classList.add('active');
-  stopContainerMetrics();
+  // 终端打开时监控照常在后台采样，只是不重绘
   document.getElementById('webshell-output').textContent = '';
   switchTermMode('pty');
   try {
@@ -788,7 +1006,11 @@ async function openTerminal(name) {
   // 建 WebSocket 连接
   const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
   const wsUrl = proto + '//' + window.location.host + '/app/lxcmanager/api/lxc/' + encodeURIComponent(name) + '/terminal';
-  termSocket = new WebSocket(wsUrl);
+  if (termSocket) { try { termSocket.close(); } catch (e) {} }
+  const ws = new WebSocket(wsUrl);
+  // 用 ArrayBuffer 交给 xterm 自己做 UTF-8 解码：逐块 readAsText 会把跨块的中文字符拆坏
+  ws.binaryType = 'arraybuffer';
+  termSocket = ws;
 
   termSocket.onopen = () => {
     // 发初始终端大小
@@ -802,7 +1024,9 @@ async function openTerminal(name) {
   };
 
   termSocket.onmessage = (e) => {
-    if (e.data instanceof Blob) {
+    if (e.data instanceof ArrayBuffer) {
+      termInstance.write(new Uint8Array(e.data));
+    } else if (e.data instanceof Blob) {
       const reader = new FileReader();
       reader.onload = () => termInstance.write(reader.result);
       reader.readAsText(e.data);
@@ -812,7 +1036,8 @@ async function openTerminal(name) {
   };
 
   termSocket.onclose = () => {
-    termSocket = null;
+    // 旧连接的 onclose 可能晚于新连接建立才触发，不能把新连接清掉
+    if (termSocket === ws) termSocket = null;
     termInstance.write('\r\n\u2501\u2501\u2501 \u8fde\u63a5\u5df2\u5173\u95ed \u2501\u2501\u2501\r\n');
   };
 
@@ -831,7 +1056,7 @@ function closeTerminal() {
   terminalName = '';
   // Reset to PTY mode for next open
   currentTermMode = 'pty';
-  restartContainerMetrics();
+  syncMetricsView();
 }
 
 let currentTermMode = 'pty';
@@ -974,10 +1199,10 @@ async function showDetailTab(section) {
   current.replaceWith(panel);
   if (section === 'monitor') {
     panel.innerHTML = '<section class="metrics-panel" id="detail-metrics"><div class="metrics-toolbar"><p class="metrics-status">等待采样</p></div><div class="metrics-grid"></div></section>';
-    restartContainerMetrics();
+    syncMetricsView();
     return;
   }
-  stopContainerMetrics();
+  syncMetricsView();
   panel.innerHTML = '<div class="loading-state"><div class="spinner"></div><p>正在加载…</p></div>';
   try {
     switch (section) {
@@ -1033,7 +1258,7 @@ async function renderDetailMeta(body) {
       <div class="meta-edit-group">
         <div class="meta-edit-row">
           <label>描述</label>
-          <input type="text" id="meta-desc" value="${esc(c.description || '')}" placeholder="容器描述">
+          <input type="text" id="meta-desc" value="${escAttr(esc(c.description || ''))}" placeholder="容器描述">
           <button class="btn btn-sm btn-primary" onclick="saveMetaDesc()">保存</button>
           ${c.description ? `<button class="btn btn-sm btn-danger" onclick="delMetaDesc()">×</button>` : ''}
         </div>
@@ -1619,7 +1844,7 @@ function closeModal() {
   detailContainer = null;
   if (detailFocus?.isConnected) detailFocus.focus({ preventScroll: true });
   detailFocus = null;
-  restartContainerMetrics();
+  syncMetricsView();
 }
 
 // ═══════════ CREATE CONTAINER ═══════════
@@ -1645,7 +1870,7 @@ async function refreshTemplateSelect() {
       tpls.map(t => {
         const note = t.note ? ' ' + t.note : '';
         const available = t.available !== false;
-        return `<option value="${esc(t.name)}" ${!available ? 'disabled style="color:#999"' : ''}>${esc(t.os)} ${t.release || ''}${note}</option>`;
+        return `<option value="${esc(t.name)}" ${!available ? 'disabled style="color:#999"' : ''}>${esc(t.os)} ${esc(t.release || '')}${note}</option>`;
       }).join('');
     // 默认选择 sshd（fnOS 上最可靠的模板）
     const sshdOpt = [...sel.options].find(o => o.value === 'sshd');
@@ -2352,6 +2577,7 @@ document.addEventListener('keydown', e => {
   if (menuTrigger) closeContainerMenu(true);
   else if (document.getElementById('prompt-modal').classList.contains('active')) closePrompt();
   else if (document.getElementById('confirm-modal').classList.contains('active')) closeConfirm();
+  else if (document.getElementById('lxc-upgrade-modal')?.classList.contains('active')) closeLxcUpgradeModal();
   else if (document.getElementById('terminal-modal').classList.contains('active')) closeTerminal();
   else closeModal();
 });

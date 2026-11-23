@@ -2,11 +2,12 @@ import asyncio
 import hashlib
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import tempfile
 import threading
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -90,6 +91,127 @@ class PerformanceTests(unittest.TestCase):
             self.assertEqual((sample["rx"], sample["tx"]), (9007199254741000, 74))
             command.assert_called_once_with("info", ["-n", "homelab", "-H"], timeout=3)
             disk.assert_not_called()
+
+
+    def test_batch_metrics_skip_stopped_and_report_all_states(self):
+        listing = {"code": 0, "stdout": "NAME STATE\nweb RUNNING\ndb STOPPED\nice FROZEN\ngone RUNNING\n"}
+
+        def sample(name):
+            if name == "gone":
+                return None, "container went away"
+            return {"state": "running" if name == "web" else "frozen", "pid": 1}, None
+
+        with patch.object(fnlxc, "run_lxc", return_value=listing), \
+                patch.object(fnlxc, "collect_container_metrics", side_effect=sample) as collect:
+            data = fnlxc.collect_all_container_metrics()
+        self.assertEqual(sorted(c.args[0] for c in collect.call_args_list), ["gone", "ice", "web"])
+        self.assertEqual(sorted(data["containers"]), ["ice", "web"])
+        self.assertEqual(data["states"], {"web": "running", "db": "stopped", "ice": "frozen", "gone": "running"})
+        self.assertIsInstance(data["sampled_at"], float)
+
+
+GOOD_SETTINGS = "lxc_path=/vol1/1000/lxc\nbackup_path=/vol1/1000/lxc/bak\nzfs_pool=vol1\nlxc_mirror=https://mirrors.tuna.tsinghua.edu.cn/lxc-images\n"
+
+
+def regular_root_file(info):
+    # Windows 无法表达 0600/owner，测试里只保留“普通文件”这一条，权限位由专门用例覆盖
+    return stat.S_ISREG(info.st_mode)
+
+
+class SettingsMirrorTests(unittest.TestCase):
+    def setUp(self):
+        self.folder = tempfile.TemporaryDirectory()
+        self.root = Path(self.folder.name)
+        self.mirror = self.root / "var-lib" / "lxcmanager" / "fnlxc.cfg"
+        self.settings = self.root / "appconf" / "fnlxc.cfg"
+
+    def tearDown(self):
+        self.folder.cleanup()
+
+    def write_mirror(self, text):
+        self.mirror.parent.mkdir(parents=True, exist_ok=True)
+        self.mirror.write_bytes(text.encode("utf-8"))
+
+    def test_whitelist_matches_backend_defaults(self):
+        self.assertEqual(set(fnlxc.DEFAULT_SETTINGS), set(host.SETTINGS_KEYS))
+
+    def test_mirror_is_written_atomically_with_private_permissions(self):
+        modes = []
+        real_chmod = os.chmod
+        def chmod(path, mode):
+            modes.append((Path(path).parent if Path(path).name.startswith(".fnlxc.cfg.") else Path(path), mode))
+            real_chmod(path, mode)
+        settings = {"lxc_path": "/vol1/1000/lxc", "unknown_key": "dropped", "stop_timeout": 180}
+        with patch.object(host.os, "chmod", side_effect=chmod), patch.object(host.os, "replace", wraps=os.replace) as replace:
+            host.write_settings_mirror(settings, self.mirror)
+        self.assertIn((self.mirror.parent, 0o700), modes)
+        self.assertIn((self.mirror.parent, 0o600), modes)    # 临时文件 0600 后再 replace
+        self.assertEqual(replace.call_args.args[1], self.mirror)
+        self.assertEqual(self.mirror.read_text(encoding="utf-8"), "lxc_path=/vol1/1000/lxc\nstop_timeout=180\n")
+        self.assertEqual([p.name for p in self.mirror.parent.iterdir()], ["fnlxc.cfg"])
+        if os.name == "posix":
+            self.assertEqual(stat.S_IMODE(self.mirror.stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(self.mirror.parent.stat().st_mode), 0o700)
+
+    def test_save_settings_mirrors_only_as_root(self):
+        with patch.object(fnlxc, "SETTINGS_FILE", str(self.settings)), \
+                patch.object(fnlxc._hostenv, "write_settings_mirror") as write:
+            with patch.object(fnlxc, "_is_root", return_value=False):
+                fnlxc.save_settings({"lxc_path": "/vol2/lxc"})
+            write.assert_not_called()
+            with patch.object(fnlxc, "_is_root", return_value=True):
+                fnlxc.save_settings({"lxc_path": "/vol2/lxc"})
+            self.assertEqual(write.call_args.args[0]["lxc_path"], "/vol2/lxc")
+            with self.assertRaises(ValueError):
+                fnlxc.save_settings({"lxc_path": "/vol2/lxc\nlxc.hook.pre-start=/bin/sh"})
+
+    def test_missing_config_is_restored(self):
+        self.write_mirror(GOOD_SETTINGS)
+        with patch.object(host, "mirror_stat_ok", regular_root_file):
+            restored, message = host.restore_settings(self.settings, self.mirror)
+        self.assertTrue(restored, message)
+        self.assertEqual(self.settings.read_text(encoding="utf-8"), GOOD_SETTINGS)
+
+    def test_existing_config_is_never_overwritten(self):
+        self.write_mirror(GOOD_SETTINGS)
+        self.settings.parent.mkdir(parents=True)
+        self.settings.write_text("lxc_path=/vol9/mine\n", encoding="utf-8")
+        with patch.object(host, "mirror_stat_ok", regular_root_file):
+            self.assertEqual(host.restore_settings(self.settings, self.mirror), (False, None))
+        self.assertEqual(self.settings.read_text(encoding="utf-8"), "lxc_path=/vol9/mine\n")
+
+    def test_bad_mirrors_are_rejected_entirely(self):
+        bad = {
+            "换行键": "lxc_path=/vol1/1000/lxc\nlxc.hook.pre-start\n=/bin/sh\n",
+            "相对路径": "lxc_path=vol1/lxc\nzfs_pool=vol1\n",
+            "非规范路径": "lxc_path=/vol1/1000/../../etc\n",
+            "非法键": "lxc_path=/vol1/1000/lxc\nlxc.hook.pre-start=/bin/sh\n",
+            "控制字符": "lxc_path=/vol1/1000/lxc\nzfs_pool=vol1\rlxc.hook=x\n",
+            "重复键": "lxc_path=/vol1/1000/lxc\nlxc_path=/tmp\n",
+        }
+        for label, text in bad.items():
+            with self.subTest(label):
+                self.write_mirror(text)
+                with patch.object(host, "mirror_stat_ok", regular_root_file):
+                    restored, message = host.restore_settings(self.settings, self.mirror)
+                self.assertFalse(restored)
+                self.assertIn("整份忽略", message)
+                self.assertFalse(self.settings.exists())
+
+    def test_mirror_with_loose_permissions_is_rejected(self):
+        def info(mode, uid=0):
+            return SimpleNamespace(st_mode=stat.S_IFREG | mode, st_uid=uid)
+        self.assertTrue(host.mirror_stat_ok(info(0o600)))
+        self.assertFalse(host.mirror_stat_ok(info(0o640)))
+        self.assertFalse(host.mirror_stat_ok(info(0o604)))
+        self.assertFalse(host.mirror_stat_ok(info(0o600, uid=1000)))
+        self.assertFalse(host.mirror_stat_ok(SimpleNamespace(st_mode=stat.S_IFIFO | 0o600, st_uid=0)))
+        self.write_mirror(GOOD_SETTINGS)
+        with patch.object(host, "mirror_stat_ok", return_value=False):
+            restored, message = host.restore_settings(self.settings, self.mirror)
+        self.assertFalse(restored)
+        self.assertIn("group/other", message)
+        self.assertFalse(self.settings.exists())
 
 
 class UninstallTests(unittest.TestCase):

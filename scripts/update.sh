@@ -15,7 +15,9 @@
 set -euo pipefail
 
 FPK="${1:-}"
-APP="fnlxc"
+# appname 已改为 lxcmanager（见 manifest）；旧版可用 APP=fnlxc 覆盖
+APP="${APP:-lxcmanager}"
+# trim-cli 路径与具体机器有关，请用 TRIM_CLI 环境变量指定
 TRIM_CLI="${TRIM_CLI:-/vol1/@appdata/deepseek.harness/dsh-data/skills/fnos/bin/trim-cli-linux-x64}"
 PSQL="psql -h /var/run/postgresql -U postgres -d appcenter"
 
@@ -54,5 +56,5 @@ sleep 8
 echo
 echo "==> 结果"
 $PSQL -t -A -F'|' -c "SELECT 'db: '||version||' / '||status FROM app WHERE app_name='${APP}';" 2>/dev/null
-echo -n "socket: "; ls -l "/usr/local/apps/@appcenter/${APP}/fnlxc.sock" 2>/dev/null | awk '{print $1, $6, $7, $8}' || echo "缺失"
+echo -n "socket: "; ls -l "/usr/local/apps/@appcenter/${APP}/lxcmanager.sock" 2>/dev/null | awk '{print $1, $6, $7, $8}' || echo "缺失"
 echo -n "版本: "; grep '^version' "/var/apps/${APP}/manifest" 2>/dev/null | awk '{print $3}'

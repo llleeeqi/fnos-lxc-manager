@@ -18,7 +18,7 @@
   }
 })();
 </script>
-<link rel="stylesheet" href="/app/lxcmanager/style.css?v=135">
+<link rel="stylesheet" href="/app/lxcmanager/style.css?v=139">
 <link rel="icon" href="/app/lxcmanager/assets/ICON-64.PNG" type="image/png">
 </head>
 <body>
@@ -70,7 +70,7 @@
         <section id="container-metrics" class="metrics-panel" aria-label="实时容器监控" hidden>
           <div class="metrics-toolbar">
             <p class="metrics-status">等待采样</p>
-            <label class="metrics-select">容器 <select id="metrics-container" onchange="restartContainerMetrics()"></select></label>
+            <label class="metrics-select">容器 <select id="metrics-container" onchange="renderActiveMetrics()"></select></label>
           </div>
           <div class="metrics-grid"></div>
         </section>
@@ -515,6 +515,6 @@
   </div>
 </div>
 
-<script src="/app/lxcmanager/app.js?v=135"></script>
+<script src="/app/lxcmanager/app.js?v=139"></script>
 </body>
 </html>

@@ -25,8 +25,17 @@ PROTOCOL_VERSION = "2025-06-18"
 SERVER_NAME = "fnlxc"
 SERVER_VERSION = "1.0.0"
 
+# 与 cmd/main 的 SOCKET_PATH="${TRIM_APPDEST}/lxcmanager.sock" 对齐（appname = lxcmanager）。
+# 本脚本安装在 <APP_ROOT>/mcp/ 下，所以 <APP_ROOT>/lxcmanager.sock 是最可靠的候选。
+_APP_ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+
 SOCKET_CANDIDATES = [
     os.environ.get("FNLXC_SOCKET", ""),
+    os.path.join(_APP_ROOT, "lxcmanager.sock"),
+    "/var/apps/lxcmanager/target/lxcmanager.sock",
+    "/var/apps/lxcmanager/lxcmanager.sock",
+    "/usr/local/apps/@appcenter/lxcmanager/lxcmanager.sock",
+    # 旧版（appname=fnlxc）路径，保留兼容
     "/var/apps/fnlxc/fnlxc.sock",
     "/usr/local/apps/@appdata/fnlxc/fnlxc.sock",
     "/usr/local/apps/@appcenter/fnlxc/fnlxc.sock",

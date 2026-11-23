@@ -114,15 +114,19 @@ do_start()
     # 清理旧的 unix socket
     rm -f "${SOCKET_PATH}"
 
-    # 后台启动 Python 服务（以 lxc 用户运行，降权）
+    # 后台启动 Python 服务 —— 直接以 root 运行。
+    # config/privilege 已声明 run-as root。早先这里是
+    #   su -s /bin/bash "$service_user" -c './fnlxc_server' || ./fnlxc_server
+    # 真机上 su 分支每次都因 socket 目录（${TRIM_APPDEST}）对服务账号不可写而 PermissionError 退出，
+    # 再回落 root，日志里只多出一段常驻 Traceback；而且 btrfs/xz/rsync/ovs-vsctl/apt-get 都需要 root，
+    # 服务账号在这里给不了真正的隔离。install_callback 仍创建账号与 sudoers、uninstall_callback 仍负责清理，
+    # 两者与这里互不冲突（后端非 root 手动调试时 run_lxc 会自动走 sudo -n）。
     (
         export TRIM_SERVICE_SOCKET="${SOCKET_PATH}"
         export TRIM_APPDEST="${TRIM_APPDEST}"
         export TRIM_PKGVAR="${TRIM_PKGVAR}"
         cd "$(dirname "${PYTHON_SERVER}")" || exit 1
-        service_user=lxcmanager
-        if id -u lxc >/dev/null 2>&1; then service_user=lxc; fi
-        su -s /bin/bash "$service_user" -c './fnlxc_server' || ./fnlxc_server
+        ./fnlxc_server
     ) >> "${LOG_FILE}" 2>&1 &
 
     local pid=$!

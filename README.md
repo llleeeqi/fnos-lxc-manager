@@ -1,8 +1,16 @@
 # LXC Manager — 飞牛 OS LXC 容器管理器
 
-AI开发构建的飞牛 fnOS 上的 LXC 容器图形化管理应用。容器生命周期管理、模板选择、快照、备份、终端等功能，**不依赖 ZFS**——容器存储在 btrfs 子卷上（LXC dir 后端），无 btrfs 时退化为普通目录（容器照常跑，快照/克隆/备份不可用）。
+AI开发构建的飞牛 fnOS 上的 LXC 容器图形化管理应用。容器生命周期管理、模板选择、快照、备份、终端、全容器实时监控、宿主 LXC 版本查看与升级等功能，**不依赖 ZFS**——容器存储在 btrfs 子卷上（LXC dir 后端），无 btrfs 时退化为普通目录（容器照常跑，快照/克隆/备份不可用）。
 
 希望能为大佬提供灵感，开发功能、UI都更好的lxc管理应用。
+
+### 版本说明（2.6.x）
+- **宿主 LXC 版本查看 / 升级**：概览「系统信息 → LXC 版本」可检查 apt 仓库里的新版本，一键升级 lxc / lxcfs / liblxc 等宿主包并实时查看输出。
+- **全容器持续监控**：开启监控后对所有运行中容器每秒采样，每个容器保留 5 分钟曲线，切换容器或页面不丢数据。
+- **以 root 运行**：后端按 `config/privilege` 直接以 root 启动，不再先尝试降权再回落；安全依赖严格的输入校验。
+- **升级保留设置**：手动安装 fpk 升级会清空应用目录，设置会从 `/var/lib/lxcmanager` 的镜像自动找回。
+- **长期运行与安全修复**：修掉了终端反复开关导致的线程/进程泄漏、备份大量输出时卡死、阻塞事件循环的慢操作等长期运行问题，以及配置注入、页面 XSS、在宿主执行容器内程序等安全隐患。
+
 ---
 
 ## 目录结构
@@ -17,17 +25,21 @@ fnos-lxc/
 │   ├── style.css             # 深色主题样式（823行）
 │   └── config                # 前端配置（默认设置）
 ├── server/
-│   └── fnlxc.py              # Python aiohttp 后端（4349行）
+│   ├── fnlxc.py              # Python aiohttp 后端（单文件）
+│   ├── host_environment.py   # 安装/卸载钩子调用的宿主包与镜像模板助手
+│   └── fnlxc_server          # 启动包装脚本
+├── tests/
+│   └── test_runtime.py       # unittest（性能缓存、批量监控、设置镜像、卸载安全）
+├── mcp/
+│   └── fnlxc_mcp.py          # 可选 MCP stdio 工具
 ├── wizard/                 # 安装向导
 │   ├── install             # 安装向导（欢迎页）
-│   ├── config              # 配置向导（路径/网络）
 │   └── uninstall           # 卸载确认向导
 ├── config/
 │   ├── privilege           # 运行权限声明
 │   └── resource            # 路径/设备资源声明
 ├── cmd/
 │   ├── main                # 服务管理器（启动/停止/重启）
-│   ├── common              # 公共函数库
 │   ├── install_init        # 安装前检查（检测 LXC、sysctl）
 │   ├── install_callback    # 安装后初始化（创建用户、sudoers、路径镜像源）
 │   ├── config_init         # 配置向导入口
@@ -35,9 +47,7 @@ fnos-lxc/
 │   ├── upgrade_init        # 升级前检查
 │   ├── upgrade_callback    # 升级后处理
 │   ├── uninstall_init      # 卸载确认向导
-│   ├── uninstall_callback  # 清理管理器应用数据，保留容器数据
-│   ├── lxc-autosnapshot    # 自动快照任务
-│   └── lxc-fetch           # 镜像下载脚本（预下载/列表/删除）
+│   └── uninstall_callback  # 清理管理器应用数据，保留容器数据
 ├── templates/
 │   └── lxc-local           # 本地模板（从缓存 rootfs.tar.xz 创建）
 ├── ICON.PNG                # 应用图标
@@ -52,14 +62,15 @@ fnos-lxc/
 
 ### 概览
 - **容器与系统信息**：显示运行中、已停止、冻结的容器数量，以及宿主 CPU 和网卡信息。点击状态可跳转到对应列表。
-- **实时监控**：开启后每秒为选定容器获取一个样本，显示 CPU、内存、网络和磁盘读写。最近 60 秒的数据只在浏览器内存里保留；关闭监控或离开页面就停止采样。
+- **LXC 版本**：显示宿主 LXC 版本与应用版本，可「检查更新」并「更新 LXC」（详见下文「查看 / 更新宿主 LXC 版本」）。
+- **实时监控**：开启后每秒用一次批量请求为**全部运行中容器**采样，显示 CPU、内存、网络和磁盘读写。每个容器各自保留最近 5 分钟的数据（只在浏览器内存里）；切换下拉框只是切换显示哪个容器，切到其他页面或详情页也继续采样。容器停止后保留历史、不再出点，删除后丢弃；点「关闭监控」或关闭页面才清空。
 
 ### 容器管理
 - 列表支持名称搜索、状态筛选、手动刷新及批量启动、停止、删除。
 - 容器页每 15 秒自动刷新。磁盘空间在后台低频扫描，首次结果出来前显示为「—」。
 
 ### 容器详情
-- **信息监控**：从容器详情打开后查看该容器的实时曲线。
+- **信息监控**：从容器详情打开后查看该容器的实时曲线；若概览已开启监控，会直接显示已采集的历史。
 - **信息**：容器配置项实时读取（IP、状态、镜像、创建时间等）
 - **元数据**：描述、WEB-UI 地址、自启动、MAC 地址、排序号
 - **配置**：LXC 配置文件在线编辑
@@ -92,6 +103,28 @@ fnos-lxc/
 - 容器默认存储路径
 - 备份路径、压缩级别、线程数
 
+### 查看 / 更新宿主 LXC 版本
+仪表盘「系统信息 → LXC 版本」旁有「检查更新」按钮：
+- 点击后后端执行 `apt-get update`（120s 超时），再用 `dpkg-query` / `apt-cache policy` 对比
+  `lxc`、`lxc-templates`、`lxcfs`、`liblxc-common`、`liblxc1` 的已装版本与候选版本。
+- 有新版本时出现「更新 LXC」按钮，确认后后台执行
+  `DEBIAN_FRONTEND=noninteractive apt-get install -y --only-upgrade -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold <上述包>`，
+  弹窗实时滚动显示 apt 输出（关闭弹窗不会中断升级，可再点「查看进度」）。
+- 升级结束后（无论成败）按新版 `/usr/share/lxc/templates/lxc-download` 重新生成应用内的镜像源副本
+  `templates/lxc-download-mirror`（与应用升级时 `host_environment.py template` 相同）；系统模板文件本身不做修改。
+
+风险与注意事项：
+- 这是对**宿主机系统软件包**的升级，不是升级本应用；apt 可能顺带升级依赖库。
+- 正在运行的容器不会因升级被停止（`lxc-start` 进程已加载旧库），但之后的 `lxc-attach` 等新调用会用新库；
+  若 `lxcfs` 被重启，运行中容器里的 `/proc/meminfo`、`/proc/cpuinfo` 等可能失效，需要重启容器。**建议先停止容器再升级。**
+- 配置文件冲突时保留本地修改（`--force-confold`）。
+- `apt-get update/install` 需要 root（后端默认以 root 运行）；若手动以非 root 调试后端，会走 `sudo -n`，而 `/etc/sudoers.d/lxcmanager` 只放行 `lxc-*`，
+  此时检查更新只能使用现有 APT 索引、升级会失败并在输出中给出原因。查询版本（`dpkg-query`/`apt-cache policy`）不需要 root。
+- 若这些包是安装本应用时自动装上的（见「卸载」），升级后版本与安装记录不再一致，卸载时将无法选择
+  「清理本应用安装的 LXC 环境」，只能仅卸载管理器。
+- 升级过程中重启本应用，apt 进程不受影响，但面板会显示“结果未知”，请重新「检查更新」确认版本。
+- 相关接口：`GET /api/system/lxc-version[?refresh=1]`、`POST /api/system/lxc-upgrade`、`GET /api/system/lxc-upgrade/progress`。
+
 ---
 
 ## 卸载
@@ -104,7 +137,7 @@ fnos-lxc/
 | 仅卸载管理器，先停止容器 | 正常关闭当前存储目录下已识别的容器 | 保留 |
 | 停止容器并清理本应用安装的 LXC 环境 | 同上 | 仅清理有本应用安装记录、未被修改且未被其他包依赖的包 |
 
-三种方式均清除 AppData 和应用设置，保留独立存储目录中的容器、镜像模板、快照及备份。卸载不会更改容器自启动，也不回滚全局防火墙或 sysctl 设置。卸载整套 LXC 组件时，组件会执行自己的服务清理；本应用会在发现包文件被改过时停止此操作。
+三种方式均清除 AppData 和应用设置，保留独立存储目录中的容器、镜像模板、快照及备份。前两种方式会保留 `/var/lib/lxcmanager` 下的设置镜像，重新安装后自动找回设置；选择清理 LXC 环境时一并删除。卸载不会更改容器自启动，也不回滚全局防火墙或 sysctl 设置。卸载整套 LXC 组件时，组件会执行自己的服务清理；本应用会在发现包文件被改过时停止此操作。
 
 从较早版本升级时，如果没有可验证的包安装记录，可以选择前两种卸载方式。早期版本对宿主做过的网络和模板修改会保留，避免覆盖安装之后的手工调整。
 
@@ -117,8 +150,8 @@ fnos-lxc/
 - 参考 fnOS 内置应用的侧栏、概览和容器详情，支持浅色和深色主题
 
 ### 后端
-- **Python aiohttp** + Unix Domain Socket （`/var/apps/lxcmanager/target/lxcmanager.sock`）
-- 由 `TRIM_SERVICE_SOCKET` 环境变量决定 socket 路径
+- **Python aiohttp** + Unix Domain Socket（`${TRIM_APPDEST}/lxcmanager.sock`，通常即 `/var/apps/lxcmanager/target/lxcmanager.sock`）
+- 由 `cmd/main` 通过 `TRIM_SERVICE_SOCKET` 环境变量传给后端
 - 所有 LXC 操作通过 `lxc-*` 命令行工具调用
 - LXC 缓存镜像：`/var/cache/lxc/download/`
 
@@ -129,8 +162,8 @@ fnos-lxc/
 - 备份格式：`.tar.zst`
 
 ### 安全模型
-- **服务账号**：安装时优先复用系统的 `lxc` 账号，否则建立应用专用的 `lxcmanager` 账号。后端优先通过该账号启动。
-- **LXC 命令**：应用的 `/etc/sudoers.d/lxcmanager` 授权服务账号执行指定的 `lxc-*` 命令。卸载保留管理员改写过的授权文件。
+- **后端以 root 运行**：`config/privilege` 声明 `run-as: root`，`cmd/main` 直接以 root 启动后端（btrfs、xz、rsync、ovs-vsctl、apt-get 都需要 root，服务账号无法提供真正的隔离）。安全依赖后端对输入的校验：容器名/参数格式、配置与元数据禁止换行、配置键黑名单、路径穿越检查、exec 危险命令黑名单、前端输出转义。
+- **服务账号与 sudoers（保留）**：安装时仍会复用 `lxc` 账号或建立 `lxcmanager` 账号，并写入只授权 `lxc-*` 命令的 `/etc/sudoers.d/lxcmanager`，仅供以非 root 手动调试后端时使用（后端非 root 时 `lxc-*` 自动走 `sudo -n`）；卸载时清理未被管理员改写过的授权文件与账号。
 
 ---
 
@@ -140,6 +173,8 @@ fnos-lxc/
 |------|------|------|
 | GET | `/api/lxc/list` | 容器列表 |
 | GET | `/api/lxc/{name}/info` | 容器详细信息 |
+| GET | `/api/lxc/metrics` | 批量实时监控：一次采样全部运行中/冻结容器（停止的不采），返回 `{sampled_at, containers: {name: 单容器 metrics 字段}, states: {name: state}}` |
+| GET | `/api/lxc/{name}/metrics` | 单容器实时监控样本（兼容保留） |
 | POST | `/api/lxc/{name}/{action}` | start/stop/restart/freeze/unfreeze/kill |
 | DELETE | `/api/lxc/{name}` | 删除容器 |
 | GET | `/api/lxc/{name}/config` | 配置文件 |
@@ -165,6 +200,9 @@ fnos-lxc/
 | GET | `/api/interfaces` | 网络接口列表 |
 | GET | `/api/cpus` | CPU 信息 |
 | GET | `/api/stats` | 系统统计 |
+| GET | `/api/system/lxc-version` | 宿主 LXC 包已装/候选版本（`?refresh=1` 先 apt-get update） |
+| POST | `/api/system/lxc-upgrade` | 后台升级宿主 LXC 包（并发时 409） |
+| GET | `/api/system/lxc-upgrade/progress` | 升级进度与 apt 输出 |
 | GET | `/api/settings` | 应用设置 |
 | PUT | `/api/settings` | 保存设置 |
 
@@ -208,8 +246,10 @@ fnos-lxc/
     transport: stdio
     command: /usr/bin/python3
     args:
-      - /var/apps/fnlxc/mcp/fnlxc_mcp.py
+      - /var/apps/lxcmanager/target/mcp/fnlxc_mcp.py
 ```
+
+socket 默认自动探测（优先 `<APP_ROOT>/lxcmanager.sock`，与 `cmd/main` 一致），也可用环境变量 `FNLXC_SOCKET` 指定。
 
 工具清单：`fnlxc_health`、`fnlxc_storage`、`fnlxc_settings`、`lxc_list`、`lxc_info`、
 `lxc_control`（start/stop/restart/freeze/unfreeze/kill）、`lxc_exec`、`lxc_config_get`、
@@ -252,6 +292,19 @@ uninstall_init、uninstall_callback、config_init、config_callback、main），
 `wizard/` 可以省略；若保留，tips 项必须用 `helpText` 字段（写 `label` 会被拒：`wizard tips helpText is empty`）。
 
 构建：`bash build.sh` → `dist/lxcmanager-x86-<version>.fpk`。
+
+### 4. 手动 fpk 升级会清空应用目录
+
+实测：手动安装新版 fpk 时，应用中心实际执行的是「卸载 + 安装」钩子（`upgrade_init` / `upgrade_callback`
+不保证被调用），`@appconf` / `@appdata` / `@apphome` 会被整个重建——`fnlxc.cfg` 消失、
+`host-packages.json` 与 sudoers 由 `install_callback` 重新生成。
+
+本应用的做法：后端每次保存设置（以及每次启动）都把配置以 root 0600 镜像到应用目录之外的
+`/var/lib/lxcmanager/fnlxc.cfg`（目录 0700，临时文件 + 原子替换）。`install_callback` 末尾与后端启动时
+各兜底一次：**仅当配置文件不存在时**才从镜像恢复，已有配置绝不覆盖。镜像必须是 root 所有、无 group/other
+权限的普通文件，逐行 `key=value`、键只允许已知设置项、值不含控制字符、路径类键必须是规范绝对路径；
+任一不符就整份忽略并记 WARNING。「恢复出厂设置」会同时删除镜像；卸载时只有选择清理 LXC 环境才删除
+`/var/lib/lxcmanager`。
 
 ---
 
