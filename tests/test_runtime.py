@@ -2,6 +2,7 @@ import asyncio
 import hashlib
 import os
 from pathlib import Path
+import shutil
 import stat
 import subprocess
 import sys
@@ -384,6 +385,333 @@ class UninstallTests(unittest.TestCase):
                 host.uninstall("remove_environment", Path("unused"), {"lxc_path": root})
         stop.assert_not_called()
         run.assert_not_called()
+
+
+TRIM_ACL_ERR = "ERROR: lsetxattr rootfs/usr/bin/x system.trim_acl= failed: Invalid argument\n"
+ORIG_CONFIG = ("lxc.include = /usr/share/lxc/config/common.conf\n"
+               "lxc.rootfs.path = dir:/somewhere/else/rootfs\n"
+               "lxc.net.0.type = veth\nlxc.net.0.ipv4.address = 192.168.3.130/24\n"
+               "lxc.cgroup2.memory.max = 2G\nlxc.start.auto = 1\n")
+
+
+class RestoreBackupTests(unittest.TestCase):
+    """从备份恢复：先恢复到临时目录，成功后才替换原容器；失败时原容器原样复原"""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.lxc = self.root / "lxc"
+        self.lxc.mkdir()
+        self.backup = self.root / "15.57.34_2026-11-21_homelab.zfs.xz"
+        self.backup.write_bytes(b"x" * 1024)
+        self.running = True
+        self.lxc_calls = []
+        self.btrfs_calls = []
+        self.recv = {"stderr": "", "xz_rc": 0, "recv_rc": 0, "ro": "false", "hang": False}
+        patches = [
+            patch.object(fnlxc, "LXC_PATH", str(self.lxc)),
+            patch.object(fnlxc, "STORAGE_IS_BTRFS", True),
+            patch.object(fnlxc, "_DATA_DIR", str(self.root / "tasks")),
+            patch.object(fnlxc.subprocess, "Popen", side_effect=self._popen),
+            patch.object(fnlxc, "btrfs_run", side_effect=self._btrfs),
+            patch.object(fnlxc, "run_lxc", side_effect=self._lxc),
+            patch.object(fnlxc.logger, "disabled", True),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        self.addCleanup(self._tmp.cleanup)
+
+    def make_existing(self):
+        ct = self.lxc / "homelab"
+        (ct / "rootfs").mkdir(parents=True)
+        (ct / "rootfs" / "old.txt").write_text("old", encoding="utf-8")
+        (ct / ".snapshots" / "snap1").mkdir(parents=True)
+        (ct / "config").write_text(ORIG_CONFIG, encoding="utf-8")
+        (ct / "fstab").write_text("/data mnt none bind 0 0\n", encoding="utf-8")
+        return ct
+
+    def _popen(self, args, stdin=None, stdout=None, stderr=None):
+        r = self.recv
+        if args[0] == "xz":
+            return SimpleNamespace(returncode=r["xz_rc"], stdout=SimpleNamespace(close=lambda: None),
+                                   wait=lambda timeout=None: r["xz_rc"], kill=lambda: None)
+        self.assertEqual(args[1:4], ["receive", "-E", "0"])
+        received = Path(args[-1]) / "rootfs"
+        received.mkdir()
+        (received / "new.txt").write_text("new", encoding="utf-8")
+        stderr.write(r["stderr"].encode())
+
+        def wait(timeout=None):
+            if r["hang"]:
+                raise subprocess.TimeoutExpired(args, timeout)
+            return r["recv_rc"]
+        return SimpleNamespace(returncode=r["recv_rc"], wait=wait, kill=lambda: None)
+
+    def _btrfs(self, args, timeout=120):
+        self.btrfs_calls.append(args)
+        if args[:2] == ["property", "get"]:
+            return 0, f"ro={self.recv['ro']}\n", ""
+        if args[:2] == ["subvolume", "snapshot"]:
+            shutil.copytree(args[2], args[3])
+            return 0, "", ""
+        if args[:2] == ["subvolume", "delete"]:
+            shutil.rmtree(args[2])
+            return 0, "", ""
+        return 1, "", "not a subvolume"
+
+    def _lxc(self, cmd, args, timeout=30):
+        self.lxc_calls.append((cmd, args))
+        self.assertNotEqual(cmd, "destroy")
+        if cmd == "info":
+            return {"code": 0, "stdout": "State: RUNNING\n" if self.running else "State: STOPPED\n", "stderr": ""}
+        if cmd == "stop":
+            self.running = False
+        elif cmd == "start":
+            self.running = True
+        return {"code": 0, "stdout": "", "stderr": ""}
+
+    def task(self, mode="restore"):
+        return fnlxc._load_task(mode, "homelab")
+
+    def assert_original_intact(self, ct):
+        self.assertEqual((ct / "config").read_text(encoding="utf-8"), ORIG_CONFIG)
+        self.assertTrue((ct / "rootfs" / "old.txt").is_file())
+        self.assertFalse((ct / "rootfs" / "new.txt").exists())
+        self.assertEqual(sorted(p.name for p in self.lxc.iterdir()), ["homelab"])
+        self.assertEqual(self.task()["status"], "error")
+
+    def test_existing_container_keeps_config_tolerates_trim_acl_and_restarts(self):
+        ct = self.make_existing()
+        self.recv.update(stderr=TRIM_ACL_ERR * 3 + "At subvol rootfs\n", recv_rc=1, ro="false")
+        info = {}
+        ok, err = fnlxc.restore_zfs_backup(str(self.backup), "homelab", task_key="homelab", result=info)
+        self.assertTrue(ok, err)
+        self.assertEqual(info, {"existed": True, "was_running": True})
+        config = (ct / "config").read_text(encoding="utf-8")
+        self.assertIn(f"lxc.rootfs.path = dir:{os.path.join(str(self.lxc), 'homelab', 'rootfs')}\n", config)
+        self.assertNotIn("/somewhere/else", config)
+        self.assertIn("lxc.net.0.ipv4.address = 192.168.3.130/24", config)
+        self.assertIn("lxc.cgroup2.memory.max = 2G", config)
+        self.assertTrue((ct / "fstab").is_file())
+        self.assertTrue((ct / "rootfs" / "new.txt").is_file())
+        self.assertFalse((ct / "rootfs" / "old.txt").exists())
+        self.assertTrue((ct / ".snapshots" / "snap1").is_dir())
+        self.assertEqual(sorted(p.name for p in self.lxc.iterdir()), ["homelab"])
+        self.assertNotIn(["subvolume", "snapshot"], [a[:2] for a in self.btrfs_calls])
+        self.assertEqual([c for c, _ in self.lxc_calls if c in ("stop", "start")], ["stop", "start"])
+        self.assertEqual(self.task()["status"], "done")
+
+    def test_stopped_container_is_not_started_and_network_untouched(self):
+        self.make_existing()
+        self.running = False
+        with patch.object(fnlxc, "_after_create") as after:
+            self.assertTrue(fnlxc.run_backup_restore_task(str(self.backup), "homelab", "restore", {"network_type": "nat"}))
+        after.assert_not_called()
+        self.assertNotIn("start", [c for c, _ in self.lxc_calls])
+
+    def test_readonly_received_subvolume_is_snapshotted_writable(self):
+        ct = self.make_existing()
+        self.recv.update(ro="true")
+        ok, err = fnlxc.restore_zfs_backup(str(self.backup), "homelab", task_key="homelab")
+        self.assertTrue(ok, err)
+        ops = [a[:2] for a in self.btrfs_calls]
+        self.assertIn(["subvolume", "snapshot"], ops)
+        self.assertIn(["subvolume", "delete"], ops)
+        self.assertTrue((ct / "rootfs" / "new.txt").is_file())
+
+    def test_unexpected_receive_error_fails_and_keeps_original(self):
+        ct = self.make_existing()
+        self.recv.update(stderr=TRIM_ACL_ERR + "ERROR: cannot open rootfs/etc: No such file\n", recv_rc=1)
+        ok, err = fnlxc.restore_zfs_backup(str(self.backup), "homelab", task_key="homelab")
+        self.assertFalse(ok)
+        self.assertIn("No such file", err)
+        self.assert_original_intact(ct)
+        self.assertNotIn("stop", [c for c, _ in self.lxc_calls])
+
+    def test_receive_failure_without_tolerated_errors_fails(self):
+        ct = self.make_existing()
+        self.recv.update(recv_rc=1)
+        ok, _ = fnlxc.restore_zfs_backup(str(self.backup), "homelab", task_key="homelab")
+        self.assertFalse(ok)
+        self.assert_original_intact(ct)
+
+    def test_corrupt_stream_fails(self):
+        ct = self.make_existing()
+        self.recv.update(xz_rc=1)
+        ok, err = fnlxc.restore_zfs_backup(str(self.backup), "homelab", task_key="homelab")
+        self.assertFalse(ok)
+        self.assertIn("解压失败", err)
+        self.assert_original_intact(ct)
+
+    def test_unreadable_ro_property_fails(self):
+        ct = self.make_existing()
+        self.recv.update(ro="")
+        ok, _ = fnlxc.restore_zfs_backup(str(self.backup), "homelab", task_key="homelab")
+        self.assertFalse(ok)
+        self.assert_original_intact(ct)
+
+    def test_timeout_writes_error_and_keeps_original(self):
+        ct = self.make_existing()
+        self.recv.update(hang=True)
+        with patch.object(fnlxc, "_restore_timeout", return_value=-1):
+            ok, err = fnlxc.restore_zfs_backup(str(self.backup), "homelab", task_key="homelab")
+        self.assertEqual((ok, err), (False, "恢复超时"))
+        self.assert_original_intact(ct)
+
+    def test_failure_after_swap_puts_original_back_and_restarts(self):
+        ct = self.make_existing()
+        real_rename = os.rename
+
+        def rename(src, dst):
+            if os.path.basename(src).startswith(".restore-"):
+                raise OSError("disk full")
+            return real_rename(src, dst)
+
+        with patch.object(fnlxc.os, "rename", side_effect=rename):
+            ok, err = fnlxc.restore_zfs_backup(str(self.backup), "homelab", task_key="homelab")
+        self.assertFalse(ok)
+        self.assertIn("disk full", err)
+        self.assert_original_intact(ct)
+        self.assertTrue((ct / ".snapshots" / "snap1").is_dir())
+        self.assertEqual([c for c, _ in self.lxc_calls if c in ("stop", "start")], ["stop", "start"])
+        self.assertTrue(self.running)
+
+    def test_task_runner_turns_unexpected_exception_into_error_status(self):
+        with patch.object(fnlxc, "restore_zfs_backup", side_effect=subprocess.TimeoutExpired(["unxz"], 120)):
+            self.assertFalse(fnlxc.run_backup_restore_task(str(self.backup), "homelab", "restore"))
+        self.assertEqual(self.task()["status"], "error")
+
+    def test_new_container_gets_minimal_config_and_network_setup(self):
+        with patch.object(fnlxc, "_after_create") as after:
+            self.assertTrue(fnlxc.run_backup_restore_task(str(self.backup), "homelab", "create", {"network_type": "bridge"}))
+        after.assert_called_once_with("homelab", network_type="bridge")
+        config = (self.lxc / "homelab" / "config").read_text(encoding="utf-8")
+        self.assertIn("lxc.uts.name = homelab", config)
+        self.assertIn(("start", ["-d", "-n", "homelab"]), self.lxc_calls)
+        self.assertEqual(self.task("create")["status"], "done")
+
+    def test_create_mode_refuses_existing_container(self):
+        ct = self.make_existing()
+        ok, _ = fnlxc.restore_zfs_backup(str(self.backup), "homelab", task_key="homelab", task_mode="create")
+        self.assertFalse(ok)
+        self.assertEqual((ct / "config").read_text(encoding="utf-8"), ORIG_CONFIG)
+
+
+class TruncatedBackupTests(unittest.TestCase):
+    @unittest.skipIf(os.name == "nt" or not shutil.which("xz"), "需要 POSIX 和 xz")
+    def test_truncated_backup_fails_fast_even_if_receive_never_exits(self):
+        import lzma
+        import time as _time
+        with tempfile.TemporaryDirectory() as folder:
+            backup = Path(folder) / "00.00.01_2026-11-30_t.zfs.xz"
+            backup.write_bytes(lzma.compress(os.urandom(4 << 20))[: 1 << 20])   # 截断的 xz
+            fake_receive = Path(folder) / "receive.sh"                          # 模拟空转的 receive -E 0
+            fake_receive.write_text("#!/bin/sh\ncat >/dev/null\nwhile :; do sleep 1; done\n")   # 读完输入后空转
+            fake_receive.chmod(0o755)
+            staging = Path(folder) / "stage"
+            staging.mkdir()
+            start = _time.monotonic()
+            with patch.object(fnlxc, "BTRFS_BIN", str(fake_receive)):
+                with self.assertRaisesRegex(RuntimeError, "解压失败"):
+                    fnlxc._btrfs_receive_backup(str(backup), str(staging), backup.stat().st_size)
+            self.assertLess(_time.monotonic() - start, 30)
+
+
+class ContainerTaskListTests(unittest.TestCase):
+    """容器列表合并恢复/创建任务：已有容器带 task，未就位的插入占位条目；error 保留到用户清除"""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        for p in (patch.object(fnlxc, "_DATA_DIR", self._tmp.name), patch.object(fnlxc.logger, "disabled", True)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def save(self, mode, name, status, **extra):
+        fnlxc._save_task(mode, name, {"status": status, "msg": extra.pop("msg", ""), "pct": extra.pop("pct", -1),
+                                      "started_at": 1700000000, **extra})
+
+    def summary(self, name, state="running", order=0):
+        info = fnlxc.empty_container_info(name)
+        info.update(state=state, container_order=order, description="", webui_url="", ips=[])
+        info.pop("ip")
+        return info
+
+    def test_list_merges_running_and_error_tasks_and_inserts_placeholders(self):
+        self.save("restore", "homelab", "running", pct=42, msg="正在解压恢复... 46%")
+        self.save("create", "newbox", "running")
+        self.save("restore", "web-restored", "error", msg="恢复失败: btrfs receive 失败")
+        self.save("restore", "db", "done", pct=100)
+        rows = fnlxc.merge_container_tasks([self.summary("homelab"), self.summary("db", "stopped")])
+        by_name = {r["name"]: r for r in rows}
+        self.assertEqual(sorted(by_name), ["db", "homelab", "newbox", "web-restored"])
+        self.assertEqual(by_name["homelab"]["task"], {"mode": "restore", "status": "running", "pct": 42,
+                                                      "msg": "正在解压恢复... 46%", "started_at": 1700000000})
+        self.assertEqual(by_name["homelab"]["state"], "running")
+        self.assertNotIn("placeholder", by_name["homelab"])
+        self.assertNotIn("task", by_name["db"])   # done 任务不展示
+        self.assertTrue(by_name["newbox"]["placeholder"])
+        self.assertEqual((by_name["newbox"]["state"], by_name["newbox"]["task"]["mode"]), ("restoring", "create"))
+        failed = by_name["web-restored"]
+        self.assertEqual((failed["state"], failed["task"]["status"]), ("restore_failed", "error"))
+        for key in ("ipv4", "ipv6", "ips", "memory_used", "disk_used", "container_order", "webui_url", "backend_type"):
+            self.assertIn(key, failed)
+
+    def test_async_list_includes_tasks(self):
+        self.save("create", "newbox", "running")
+        with patch.object(fnlxc, "run_lxc", return_value={"code": 0, "stdout": "NAME STATE\n"}):
+            rows = asyncio.run(fnlxc.async_list_containers())
+        self.assertEqual([(r["name"], r["state"], r["placeholder"]) for r in rows], [("newbox", "restoring", True)])
+
+    def test_running_task_wins_and_unrelated_files_are_ignored(self):
+        self.save("restore", "homelab", "error", msg="旧失败")
+        self.save("create", "homelab", "running")
+        self.save("backup", "homelab", "running")
+        Path(self._tmp.name, "task_restore_..json").write_text("{}", encoding="utf-8")
+        tasks = fnlxc.list_container_tasks()
+        self.assertEqual(list(tasks), ["homelab"])
+        self.assertEqual((tasks["homelab"]["mode"], tasks["homelab"]["status"]), ("create", "running"))
+
+    def test_clear_rejects_running_and_removes_only_error_tasks(self):
+        self.save("restore", "homelab", "running")
+        self.assertEqual(fnlxc.clear_container_task("homelab")[:2], (False, 409))
+        self.assertEqual(fnlxc._load_task("restore", "homelab")["status"], "running")
+        self.save("restore", "homelab", "error", msg="x")
+        self.assertEqual(fnlxc.clear_container_task("homelab")[:2], (True, 200))
+        self.assertIsNone(fnlxc._load_task("restore", "homelab"))
+        self.assertEqual(fnlxc.clear_container_task("homelab")[:2], (False, 404))
+        self.save("create", "other", "done")
+        self.assertEqual(fnlxc.clear_container_task("other")[:2], (False, 404))
+        self.assertIsNotNone(fnlxc._load_task("create", "other"))
+
+    def test_error_task_stays_until_cleared(self):
+        self.save("restore", "homelab", "error", msg="x")
+        self.assertIn("homelab", fnlxc.list_container_tasks())
+        self.assertIn("homelab", fnlxc.list_container_tasks())
+
+    def test_interrupted_running_tasks_become_errors_on_startup(self):
+        self.save("restore", "homelab", "running", pct=30)
+        self.save("restore", "db", "error", msg="keep")
+        self.assertEqual(fnlxc.mark_interrupted_container_tasks(), ["homelab"])
+        task = fnlxc._load_task("restore", "homelab")
+        self.assertEqual((task["status"], task["started_at"]), ("error", 1700000000))
+        self.assertEqual(fnlxc._load_task("restore", "db")["msg"], "keep")
+
+    def test_stats_count_restoring(self):
+        self.save("restore", "homelab", "running")
+        self.save("create", "newbox", "running")
+        self.save("restore", "db", "error")
+        with patch.object(fnlxc, "load_settings", return_value={"backup_path": self._tmp.name}), \
+                patch.object(fnlxc, "count_snapshot_dirs", return_value=0), patch.object(fnlxc, "container_is_zfs", return_value=False):
+            self.assertEqual(fnlxc.container_stats([("homelab", "running")])["restoring"], 2)
+
+    def test_restore_task_records_started_at(self):
+        fnlxc._save_task("restore", "homelab", {"status": "running", "started_at": 1600000000})
+        with patch.object(fnlxc, "STORAGE_IS_BTRFS", False):
+            fnlxc.restore_zfs_backup("missing.zfs.xz", "homelab", task_key="homelab")
+        task = fnlxc._load_task("restore", "homelab")
+        self.assertEqual((task["status"], task["started_at"]), ("error", 1600000000))
 
 
 if __name__ == "__main__":

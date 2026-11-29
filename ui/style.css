@@ -477,6 +477,22 @@ svg .metric-tone-1 { color: var(--chart-1); }
 .row-state { flex: 0 0 auto; padding: 0 6px; border-radius: 4px; font-size: 11px; line-height: 18px; color: var(--text-muted); background: var(--soft-2); }
 .row-state.running { color: var(--success); background: var(--success-subtle); }
 .row-state.frozen { color: var(--warning); background: var(--warning-subtle); }
+/* 从备份恢复 / 创建任务（亮色、暗色主题都走变量） */
+.row-state.task-running { color: var(--primary); background: var(--primary-subtle); font-variant-numeric: tabular-nums; }
+.row-state.task-running.is-indeterminate { animation: task-pulse 1.4s ease-in-out infinite; }
+.row-state.task-error { min-width: 0; max-width: 420px; overflow: hidden; text-overflow: ellipsis; color: var(--danger); background: var(--danger-subtle); }
+.task-error-msg { color: var(--danger); white-space: normal !important; overflow-wrap: anywhere; }
+.container-glyph.restoring i { background: var(--primary); }
+.container-glyph.failed { color: var(--danger); background: var(--danger-subtle); }
+.container-glyph.failed i { background: var(--danger); }
+.container-card.is-placeholder { border-style: dashed; }
+.container-card.is-placeholder .container-entry { cursor: default; }
+.container-card.is-placeholder .row-check input { cursor: not-allowed; }
+.row-check input:disabled { cursor: not-allowed; opacity: .3; }
+.container-power:disabled, .container-power:disabled:hover { opacity: .4; cursor: not-allowed; background: transparent; }
+.detail-summary-label .row-state { justify-self: start; margin-top: 4px; }
+@keyframes task-pulse { 50% { opacity: .55; } }
+@media (prefers-reduced-motion: reduce) { .row-state.task-running.is-indeterminate { animation: none; } }
 .row-metrics { display: flex; flex-wrap: wrap; column-gap: 18px; row-gap: 2px; color: var(--text-muted); font-size: 12px; font-variant-numeric: tabular-nums; }
 .row-metrics > span { white-space: nowrap; }
 .row-metrics b { font-weight: 400; color: var(--text-secondary); }

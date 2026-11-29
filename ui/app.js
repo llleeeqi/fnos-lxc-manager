@@ -126,8 +126,8 @@ function fmtDisk(b) {
   while (b >= 1024 && i < u.length-1) { b /= 1024; i++; }
   return `${b.toFixed(1)} ${u[i]}`;
 }
-function fmtState(s) { return { running: '运行中', stopped: '已停止', frozen: '已冻结', starting: '启动中', stopping: '停止中', 'backing up': '创建中' }[s] || s; }
-function stateClass(s) { return { running: 'running', stopped: 'stopped', frozen: 'frozen', 'backing up': 'running' }[s] || 'unknown'; }
+function fmtState(s) { return { running: '运行中', stopped: '已停止', frozen: '已冻结', starting: '启动中', stopping: '停止中', 'backing up': '创建中', restoring: '恢复中', restore_failed: '恢复失败' }[s] || s; }
+function stateClass(s) { return { running: 'running', stopped: 'stopped', frozen: 'frozen', 'backing up': 'running', restoring: 'restoring', restore_failed: 'failed' }[s] || 'unknown'; }
 function fmtDate(d) { if (!d) return '-'; try { return new Date(d).toLocaleString('zh-CN'); } catch(e) { return d; } }
 
 // ═══════════ Tab Navigation ═══════════
@@ -178,6 +178,7 @@ async function loadDashboard() {
           <li>${iconMarkup('container')}<span>共 ${count('', d.total, '个容器')}；${count('running', d.running, '个运行中')}</span></li>
           <li>${iconMarkup('power')}<span>${count('stopped', d.stopped, '个已停止')}；${count('frozen', d.frozen, '个已冻结')}</span></li>
           <li>${iconMarkup('images')}<span>共 <b>${Number(d.snapshots) || 0}</b> 个快照；<b>${Number(d.backups) || 0}</b> 份备份</span></li>
+          ${Number(d.restoring) > 0 ? `<li>${iconMarkup('refresh')}<span>恢复中 <b>${Number(d.restoring)}</b> 个</span></li>` : ''}
         </ul>
       </section>
       <section class="overview-card overview-service">
@@ -347,6 +348,7 @@ async function pollLxcUpgrade() {
  * 从容器数组更新 header 统计（运行数/总数）
  */
 function updateHeaderStats(cons) {
+  cons = cons.filter(c => !c.placeholder);   // 占位条目（从备份新建中/失败）不计入容器数
   const running = cons.filter(c => c.state === 'running').length;
   document.getElementById('header-stats').textContent = `${running}/${cons.length} 运行`;
 }
@@ -373,14 +375,25 @@ async function loadContainers(silent = false) {
     const changed = !containerListLoaded || containers.length !== data.length || data.some((c, i) => {
       const old = containers[i];
       return old.name !== c.name || old.state !== c.state || old.webui_url !== c.webui_url ||
-        old.backend_type !== c.backend_type || String(old.ipv4) !== String(c.ipv4) || String(old.ipv6) !== String(c.ipv6);
+        old.backend_type !== c.backend_type || String(old.ipv4) !== String(c.ipv4) || String(old.ipv6) !== String(c.ipv6) ||
+        taskKey(old) !== taskKey(c);
     });
     containers = data;
     containerListLoaded = true;
-    const names = new Set(data.map(c => c.name));
+    // 恢复中 / 占位条目不可勾选（批量启动/停止/删除）
+    const names = new Set(data.filter(c => !containerLocked(c)).map(c => c.name));
     for (const name of selected) if (!names.has(name)) selected.delete(name);
     if (changed) renderContainers();
     else updateContainerCards();
+    if (detailOpen) {
+      const current = data.find(c => c.name === currentContainer);
+      if (current && taskKey(current) !== taskKey(detailContainer)) {
+        const wasBusy = containerBusy(detailContainer);
+        updateDetailSummary(current);
+        if (wasBusy && !containerBusy(current)) showDetailTab(activeDetailTab);   // 恢复结束，解除各 Tab 的锁定
+      }
+    }
+    syncTaskRefresh();
     const count = document.getElementById('container-count-badge');
     count.textContent = data.length;
     count.hidden = data.length === 0;
@@ -454,7 +467,7 @@ function toggleContainerMetrics() {
 }
 
 function metricsContainerNames() {
-  const names = containerListLoaded ? containers.map(c => c.name) : [];
+  const names = containerListLoaded ? containers.filter(c => !c.placeholder).map(c => c.name) : [];
   for (const name of metricsStates.keys()) if (!names.includes(name)) names.push(name);
   return names;
 }
@@ -649,6 +662,35 @@ function updateContainerCards() {
 }
 
 function escAttr(s) { return s.replace(/"/g, '&quot;'); }
+
+// ═══════════ 恢复 / 从备份创建任务（/list 返回的 task 字段）═══════════
+function containerBusy(c) { return c?.task?.status === 'running'; }
+function containerLocked(c) { return Boolean(c?.placeholder) || containerBusy(c); }
+function taskKey(c) { const t = c?.task; return t ? `${t.mode}|${t.status}|${t.pct}|${t.msg}` : ''; }
+function taskLabel(t) {
+  const create = t.mode === 'create';
+  if (t.status === 'error') {
+    const label = create ? '创建失败' : '恢复失败';
+    // 后端消息可能自带“恢复失败: ”前缀，避免重复显示
+    const msg = String(t.msg || '未知错误').replace(/^(恢复|创建)失败[:：]\s*/, '');
+    return `${label}：${msg}`;
+  }
+  const pct = Number(t.pct);
+  const progress = Number.isFinite(pct) && pct >= 0 ? ` ${Math.min(100, Math.round(pct))}%` : '';
+  return create ? `正在从备份创建…${progress}` : `恢复中${progress || '…'}`;
+}
+function taskBadge(c) {
+  const t = c?.task;
+  if (!t) return '';
+  const cls = t.status === 'error' ? 'task-error' : `task-running${Number(t.pct) >= 0 ? '' : ' is-indeterminate'}`;
+  return `<span class="row-state ${cls}" title="${escAttr(esc(t.msg || ''))}">${esc(taskLabel(t))}</span>`;
+}
+async function clearContainerTask(name) {
+  try {
+    await lxc(`/${encodeURIComponent(name)}/task`, 'DELETE');
+  } catch (e) { toast('清除失败: ' + e.message, 'error'); }
+  loadContainers();
+}
 function filterContainers() { renderContainers(); }
 function setFilter(state) {
   filterState = state;
@@ -685,6 +727,10 @@ function containerGlyph(state) {
 
 function containerActions(c) {
   const key = jsEscape(c.name);
+  const ack = c.task?.status === 'error'
+    ? `<button type="button" class="btn btn-sm btn-secondary" title="清除失败提示" onclick="clearContainerTask('${key}')">知道了</button>` : '';
+  if (c.placeholder) return ack;   // 占位条目（容器还不存在）：没有电源/更多操作
+  const busy = containerBusy(c);
   const running = c.state === 'running';
   const power = running ? ['stop', '停止', 'power'] : c.state === 'frozen' ? ['unfreeze', '解冻', 'play'] : ['start', '启动', 'power'];
   let link = '';
@@ -696,8 +742,8 @@ function containerActions(c) {
       }
     } catch (_) {}
   }
-  return `${link}
-    <button type="button" class="icon-btn container-power is-${stateClass(c.state)}" title="${power[1]}" aria-label="${power[1]} ${esc(c.name)}" onclick="act('${key}','${power[0]}')">${iconMarkup(power[2])}</button>
+  return `${ack}${link}
+    <button type="button" class="icon-btn container-power is-${stateClass(c.state)}" title="${busy ? '恢复进行中' : power[1]}" aria-label="${power[1]} ${esc(c.name)}" ${busy ? 'disabled' : ''} onclick="act('${key}','${power[0]}')">${iconMarkup(power[2])}</button>
     <button type="button" class="icon-btn container-more" aria-expanded="false" title="更多操作" aria-label="${esc(c.name)} 的更多操作" onclick="openContainerMenu(this,'${key}')">${iconMarkup('more')}</button>`;
 }
 
@@ -717,14 +763,15 @@ function openContainerMenu(trigger, name) {
   if (wasOpen) return;
   const container = containers.find(c => c.name === name) ||
     (detailOpen && name === currentContainer ? detailContainer : null);
-  if (!container) return;
+  if (!container || container.placeholder) return;
   const menu = document.getElementById('container-actions-menu');
-  const actions = [
+  const busy = containerBusy(container);
+  const actions = busy ? [['overview', 'container', '查看详情']] : [
     ['overview', 'container', '查看详情'], ['monitor', 'monitor', '信息监控'],
     ['snapshots', 'images', '快照'], ['backups', 'log', '备份'],
   ];
-  if (container.state === 'running') actions.push(['restart', 'refresh', '重启'], ['freeze', 'pause', '冻结'], ['stop', 'stop', '停止'], ['terminal', 'terminal', '终端']);
-  if (container.state !== 'running') actions.push(['delete', 'trash', '删除']);
+  if (!busy && container.state === 'running') actions.push(['restart', 'refresh', '重启'], ['freeze', 'pause', '冻结'], ['stop', 'stop', '停止'], ['terminal', 'terminal', '终端']);
+  if (!busy && container.state !== 'running') actions.push(['delete', 'trash', '删除']);
   menu.innerHTML = actions.map(([action, icon, label]) =>
     `<button type="button" data-action="${action}" class="${action === 'delete' ? 'menu-danger' : ''}">${iconMarkup(icon)}${label}</button>`).join('');
   menu.onclick = e => {
@@ -770,12 +817,27 @@ function renderContainers() {
     const labels = containerLabels(c);
     const key = jsEscape(c.name);
     const ip = (c.ipv4 || []).find(ip => ip !== '127.0.0.1') || (c.ipv6 || [])[0] || '';
+    const locked = containerLocked(c);
+    if (c.placeholder) {
+      // 容器还不存在（从备份新建中 / 失败）：只展示任务状态，不能进入详情
+      return `<article class="container-card is-placeholder" data-name="${escAttr(esc(c.name))}">
+      <label class="row-check"><input type="checkbox" aria-label="选择 ${esc(c.name)}" disabled></label>
+      <div class="container-entry" aria-disabled="true">
+        ${containerGlyph(c.state)}
+        <span class="row-content">
+          <span class="row-primary"><strong>${esc(c.name)}</strong>${taskBadge(c)}</span>
+          <span class="row-metrics">${c.task?.status === 'error' ? `<span class="task-error-msg">${esc(c.task.msg || '')}</span>` : '<span>容器文件尚未就位，完成后自动出现在列表中</span>'}</span>
+        </span>
+      </div>
+      <div class="row-actions">${containerActions(c)}</div>
+    </article>`;
+    }
     return `<article class="container-card ${selected.has(c.name) ? 'selected' : ''}" data-name="${escAttr(esc(c.name))}">
-      <label class="row-check"><input type="checkbox" aria-label="选择 ${esc(c.name)}" ${selected.has(c.name) ? 'checked' : ''} onchange="toggleSel('${key}')"></label>
+      <label class="row-check"><input type="checkbox" aria-label="选择 ${esc(c.name)}" ${selected.has(c.name) ? 'checked' : ''} ${locked ? 'disabled' : ''} onchange="toggleSel('${key}')"></label>
       <button type="button" class="container-entry" onclick="openDetail('${key}')">
         ${containerGlyph(c.state)}
         <span class="row-content">
-          <span class="row-primary"><strong>${esc(c.name)}</strong><span class="row-state ${stateClass(c.state)}">${esc(fmtState(c.state))}</span></span>
+          <span class="row-primary"><strong>${esc(c.name)}</strong><span class="row-state ${stateClass(c.state)}">${esc(fmtState(c.state))}</span>${taskBadge(c)}</span>
           <span class="row-metrics">
             <span>系统: <b>${esc(shortOsName(c.os, c.release))}</b></span>
             ${ip ? `<span class="row-address">IP: <b>${esc(ip)}</b></span>` : ''}
@@ -793,6 +855,7 @@ function renderContainers() {
 
 // ═══════════ Selection & Batch ═══════════
 function toggleSel(name) {
+  if (containerLocked(containers.find(c => c.name === name))) return;
   if (selected.has(name)) selected.delete(name); else selected.add(name);
   renderContainers();
 }
@@ -820,6 +883,10 @@ async function batchDelete() {
 }
 
 async function act(name, action, silent = false) {
+  if (containerLocked(containers.find(c => c.name === name))) {
+    if (!silent) toast(`${name} 正在从备份恢复，请等待完成`, 'warning');
+    return;
+  }
   try {
     await lxc(`/${encodeURIComponent(name)}/${action}`, 'POST');
     if (!silent) toast(`${action} ${name} 成功`, 'success');
@@ -833,6 +900,10 @@ async function act(name, action, silent = false) {
   } catch(e) { if (!silent) toast(`${action} 失败: ${e.message}`, 'error'); }
 }
 async function delContainer(name, silent = false) {
+  if (containerLocked(containers.find(c => c.name === name))) {
+    if (!silent) toast(`${name} 正在从备份恢复，请等待完成`, 'warning');
+    return;
+  }
   if (!silent) {
     confirm(`将删除容器「${name}」及其容器文件。此操作无法撤销。`, async () => {
       try {
@@ -1133,6 +1204,7 @@ function detailTopTab(section) {
 }
 
 function openDetail(name, tab = 'info') {
+  if (containers.find(c => c.name === name)?.placeholder) return;   // 容器还不存在
   if (!detailOpen) detailFocus = document.activeElement;
   currentContainer = name;
   detailOpen = true;
@@ -1173,9 +1245,11 @@ function navigateDetailTabs(event) {
 function updateDetailSummary(c) {
   const summary = document.getElementById('detail-summary');
   if (!detailOpen || !summary) return;
-  detailContainer = { ...detailContainer, ...c, name: currentContainer };
+  // task 只以容器列表为准（/info 不带 task），任务结束后随列表刷新消失
+  const listed = containers.find(row => row.name === currentContainer);
+  detailContainer = { ...detailContainer, ...c, name: currentContainer, task: listed ? listed.task : c.task };
   summary.innerHTML = `${containerGlyph(detailContainer.state)}
-    <div class="detail-summary-label"><strong>${esc(currentContainer)}</strong><small>${esc(fmtState(detailContainer.state) || '状态未知')}</small></div>
+    <div class="detail-summary-label"><strong>${esc(currentContainer)}</strong><small>${esc(fmtState(detailContainer.state) || '状态未知')}</small>${taskBadge(detailContainer)}</div>
     <div class="row-actions">${containerActions(detailContainer)}</div>`;
 }
 
@@ -1230,6 +1304,10 @@ async function showDetailTab(section) {
     panel.innerHTML = `<div class="detail-subnav" role="group" aria-label="设置分类">${DETAIL_SETTINGS.map(([id, text]) =>
       `<button type="button" class="${id === section ? 'active' : ''}" aria-pressed="${id === section}" onclick="showDetailTab('${id}')">${text}</button>`).join('')}</div><div class="detail-pane"></div>`;
     pane = panel.querySelector('.detail-pane');
+  }
+  if (section !== 'info' && containerBusy(detailContainer)) {
+    pane.innerHTML = `<div class="empty-state"><h3>${esc(taskLabel(detailContainer.task))}</h3><p>恢复完成前暂不可操作，完成后自动刷新。</p></div>`;
+    return;
   }
   pane.innerHTML = '<div class="loading-state"><div class="spinner"></div><p>正在加载…</p></div>';
   try {
@@ -1861,7 +1939,8 @@ async function restoreBackup(file) {
     showRestoreProgressModal(file, newname, 'restore');
     try {
       await lxc('/' + encodeURIComponent(currentContainer) + '/backup/' + encodeURIComponent(file) + '/restore', 'POST', { newname });
-      // 轮询由 showRestoreProgressModal 启动，后端返回 202 后才开始
+      // 轮询由 showRestoreProgressModal 启动，后端返回 202 后才开始；列表立即显示“恢复中”
+      loadContainers(true);
     } catch(e) {
       closeRestoreProgress();
       toast('恢复失败: ' + e.message, 'error');
@@ -2041,7 +2120,8 @@ async function handleCreateFromBackup(e) {
   showRestoreProgressModal(backup_name, name, 'create');
   try {
     await lxc('/create/from-backup', 'POST', { name, backup_name, network_type: document.getElementById('backup-network_type').value });
-    // 轮询由 showRestoreProgressModal 启动，后端返回 202 后才开始
+    // 轮询由 showRestoreProgressModal 启动，后端返回 202 后才开始；列表立即显示占位条目
+    loadContainers(true);
   } catch(e) {
     closeRestoreProgress();
     toast('创建失败: ' + e.message, 'error');
@@ -2572,18 +2652,28 @@ document.addEventListener('DOMContentLoaded', syncCreateNetworkUI);
 if (document.readyState !== 'loading') syncCreateNetworkUI();
 
 // ═══════════ Auto-refresh ═══════════
-function startAutoRefresh() {
+const AUTO_REFRESH_MS = 15000, TASK_REFRESH_MS = 3000;   // 有恢复/创建任务进行中时缩短到 3 秒
+let autoRefreshMs = 0;
+function hasRunningTask() { return containers.some(containerBusy); }
+function startAutoRefresh(ms = hasRunningTask() ? TASK_REFRESH_MS : AUTO_REFRESH_MS) {
   if (autoRefresh) clearInterval(autoRefresh);
+  autoRefreshMs = ms;
   autoRefresh = setInterval(() => {
-    // 不刷新如果模态框、终端或详情面板打开
+    const busy = hasRunningTask();
+    // 不刷新如果模态框、终端打开；详情面板打开时只在有任务进行中时刷新（更新头部进度）
     const modal = document.getElementById('modal');
     const terminal = document.getElementById('terminal-modal');
     if ((modal && modal.classList.contains('active')) ||
         (terminal && terminal.classList.contains('active')) ||
-        detailOpen) return;
+        (detailOpen && !busy)) return;
     const active = document.querySelector('.tab-content.active');
-    if (!document.hidden && active && active.id === 'tab-containers') loadContainers(true);
-  }, 15000);
+    if (!document.hidden && active && (active.id === 'tab-containers' || (busy && detailOpen))) loadContainers(true);
+  }, ms);
+}
+function syncTaskRefresh() {
+  if (!autoRefresh) return;   // 首次运行向导期间尚未启动自动刷新
+  const want = hasRunningTask() ? TASK_REFRESH_MS : AUTO_REFRESH_MS;
+  if (want !== autoRefreshMs) startAutoRefresh(want);
 }
 
 // ═══════════ Init ═══════════

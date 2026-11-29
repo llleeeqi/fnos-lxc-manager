@@ -20,6 +20,7 @@ import signal
 import stat
 import struct
 import subprocess
+import tempfile
 import termios
 import time
 import fcntl
@@ -86,7 +87,7 @@ APP_ROOT = os.path.normpath(os.environ.get("TRIM_APPDEST", os.path.join(os.path.
 UI_DIR = os.path.join(APP_ROOT, "ui")
 
 # 版本号：build.sh 把 manifest 的 version 写进 app/.version，优先读它；常量只是兜底
-APP_VERSION_FALLBACK = "2.6.9"
+APP_VERSION_FALLBACK = "2.7.2"
 
 
 def _read_app_version():
@@ -795,6 +796,106 @@ def _delete_task(mode, key):
         pass
 
 
+# 在容器列表里展示的任务：恢复已有容器 / 从备份创建新容器
+CONTAINER_TASK_MODES = ("restore", "create")
+_CONTAINER_TASK_FILE_RE = re.compile(r"^task_(restore|create)_(.+)\.json$")
+
+
+def _task_started_at(mode, key):
+    """任务开始时间：沿用任务文件里已有的 started_at，没有则取当前时间"""
+    task = _load_task(mode, key)
+    if isinstance(task, dict) and isinstance(task.get("started_at"), (int, float)) and task["started_at"] > 0:
+        return int(task["started_at"])
+    return int(time.time())
+
+
+def list_container_tasks():
+    """{容器名: task}：restore/create 中 status 为 running/error 的任务（同名时 running 优先）。
+    done 任务不列出（30 分钟后自动删除）；error 任务保留到用户清除。"""
+    tasks = {}
+    try:
+        files = os.listdir(_DATA_DIR)
+    except OSError:
+        return tasks
+    for fn in files:
+        m = _CONTAINER_TASK_FILE_RE.match(fn)
+        if not m or not validate_container_name(m.group(2)):
+            continue
+        mode, name = m.groups()
+        task = _load_task(mode, name)
+        if not isinstance(task, dict) or task.get("status") not in ("running", "error"):
+            continue
+        started = task.get("started_at")
+        if not isinstance(started, (int, float)) or started <= 0:
+            try:
+                started = int(os.path.getmtime(_task_path(mode, name)))
+            except OSError:
+                started = 0
+        pct = task.get("pct", -1)
+        entry = {"mode": mode, "status": task["status"], "msg": str(task.get("msg") or ""),
+                 "pct": pct if isinstance(pct, (int, float)) else -1, "started_at": int(started)}
+        prev = tasks.get(name)
+        if prev is None or (prev["status"] != "running" and entry["status"] == "running"):
+            tasks[name] = entry
+    return tasks
+
+
+def clear_container_task(name):
+    """删除容器的 error 状态恢复/创建任务文件。返回 (ok, http_status, msg)；有进行中的任务时拒绝。"""
+    found = []
+    for mode in CONTAINER_TASK_MODES:
+        task = _load_task(mode, name)
+        if not isinstance(task, dict):
+            continue
+        if task.get("status") == "running":
+            return False, 409, "任务仍在进行中，无法清除"
+        if task.get("status") == "error":
+            found.append(mode)
+    if not found:
+        return False, 404, "没有可清除的失败任务"
+    for mode in found:
+        _delete_task(mode, name)
+    logger.info("已清除容器 %s 的失败任务: %s", name, ", ".join(found))
+    return True, 200, "已清除"
+
+
+def mark_interrupted_container_tasks():
+    """服务启动时：上次进程里还在 running 的恢复/创建任务已随进程中断，改为 error，避免页面一直显示“恢复中”。"""
+    changed = []
+    for name, task in list_container_tasks().items():
+        if task["status"] != "running":
+            continue
+        _save_task(task["mode"], name, {"status": "error", "pct": 0, "started_at": task["started_at"],
+                                        "msg": "服务重启，任务已中断（请检查容器目录与 .bak-* / .restore-* 残留）"})
+        changed.append(name)
+    if changed:
+        logger.warning("服务重启前未完成的恢复/创建任务已标记为失败: %s", ", ".join(changed))
+    return changed
+
+
+def merge_container_tasks(summaries, tasks=None):
+    """把恢复/创建任务合并进容器列表：已存在的容器加 task 字段；还不存在的插入占位条目。"""
+    if tasks is None:
+        tasks = list_container_tasks()
+    rows = list(summaries)
+    listed = set()
+    for c in rows:
+        task = tasks.get(c.get("name"))
+        if task:
+            c["task"] = task
+        listed.add(c.get("name"))
+    for name, task in tasks.items():
+        if name in listed:
+            continue
+        info = empty_container_info(name)
+        info["state"] = "restoring" if task["status"] == "running" else "restore_failed"
+        info.pop("ip", None)
+        info.update(ips=[], description="", webui_url="", container_order=0,
+                    task=task, placeholder=True)
+        rows.append(info)
+    return sort_container_summaries(rows)
+
+
 # ── Backup progress tracking ──
 # NOTE: backup_tasks 保留用于内存引用，_run_zfs_backup 同时写文件供轮询
 backup_tasks = {}
@@ -1123,7 +1224,8 @@ async def async_list_containers():
         loop.run_in_executor(_summary_workers, get_container_summary, name, state)
         for name, state in rows
     ))
-    return sort_container_summaries(summaries)
+    tasks = await loop.run_in_executor(_summary_workers, list_container_tasks)
+    return merge_container_tasks(summaries, tasks)
 
 
 _summary_workers = ThreadPoolExecutor(max_workers=4, thread_name_prefix="lxc-summary")
@@ -1359,7 +1461,7 @@ def get_container_summary(name, state=None):
 
 def list_containers():
     rows = parse_container_states(run_lxc("ls", ["--fancy"], timeout=5))
-    return sort_container_summaries(get_container_summary(name, state) for name, state in rows)
+    return merge_container_tasks(get_container_summary(name, state) for name, state in rows)
 
 
 # ── Cgroup helpers ──────────────────────────────
@@ -1546,8 +1648,9 @@ def container_stats(rows):
             backups = sum(count_backup_files(entry.path) for entry in entries if entry.is_dir())
     except OSError:
         pass
+    restoring = sum(t["status"] == "running" for t in list_container_tasks().values())
     return {"total": len(rows), "running": running, "frozen": frozen,
-            "stopped": len(rows) - running - frozen, "snapshots": snapshots,
+            "stopped": len(rows) - running - frozen, "snapshots": snapshots, "restoring": restoring,
             "backups": backups, "lxc_path": LXC_PATH, "lxc_version": "",
             "storage_volume": ZFS_POOL or ""}  # 仅供概览「存储位置」展示
 
@@ -2411,133 +2514,381 @@ def rotate_backups(name):
     return removed
 
 
-def restore_zfs_backup(backup_path, newname, task_key=None, on_progress=None, task_mode="restore"):
-    """从 .zfs.xz 备份文件恢复 ZFS 容器：xz -d | zfs recv -F
+# btrfs receive 的 stderr 中可以容忍的行：
+#   fnOS 备份流带私有扩展属性 system.trim_acl，当前内核写入报 Invalid argument（-E 0 让 receive 继续）
+#   "At subvol xxx" 是正常的进度输出
+_RECEIVE_TOLERATED_RES = (re.compile(r"lsetxattr .* system\.trim_acl="), re.compile(r"^At subvol "))
+_TRIM_ACL_RE = _RECEIVE_TOLERATED_RES[0]
+
+
+# xz 正常读完之后，btrfs receive 写完剩余数据的最长等待（秒）
+_RECEIVE_FINISH_GRACE = 600
+
+
+def _restore_timeout(total_size):
+    """解压 + receive 的总超时（秒）：至少 1 小时，按 2MB/s 的压缩数据速率放宽"""
+    return max(3600, int(total_size // (2 * 1024 * 1024)))
+
+
+def _container_running(name):
+    r = run_lxc("info", ["-n", name, "-s"], timeout=10)
+    return r.get("code") == 0 and "running" in (r.get("stdout") or "").lower()
+
+
+def _delete_path_with_subvols(path):
+    """删除目录：其中的 btrfs 子卷（rootfs / 快照 / receive 临时子卷）先 subvolume delete，再 rmtree。
+    只做文件系统操作，绝不调用 lxc-destroy。返回目录是否已不存在。"""
+    if not path or not os.path.lexists(path):
+        return True
+    if os.path.islink(path) or not os.path.isdir(path):
+        os.unlink(path)
+        return True
+    subvols = []
+    for sub in (SNAP_DIRNAME, ".restore_tmp"):
+        d = os.path.join(path, sub)
+        if os.path.isdir(d) and not os.path.islink(d):
+            subvols += [os.path.join(d, e) for e in os.listdir(d)]
+    subvols.append(os.path.join(path, "rootfs"))
+    for sp in subvols:
+        if subvol_is(sp):
+            rc, _, err = btrfs_run(["subvolume", "delete", sp], timeout=900)
+            if rc != 0:
+                logger.warning("子卷删除失败 %s: %s", sp, err.strip()[:300])
+    shutil.rmtree(path, ignore_errors=True)
+    return not os.path.lexists(path)
+
+
+def _btrfs_receive_backup(backup_path, staging, total_size=0, on_read=None):
+    """xz -dc <backup> | btrfs receive -E 0 <staging>，返回 (子卷路径, 是否只读)；失败抛异常。
+
+    - 不再单独 unxz -t 预检（大文件会超时），解压管道本身的返回码就能发现损坏
+    - -E 0：遇到错误不中止；stderr 收集到临时文件，结束后逐行检查，只容忍 system.trim_acl 与 "At subvol"
+    - 成功判据：xz rc=0（流被完整读完）且无意外错误行；有被容忍错误时忽略 receive rc（会是 1），
+      此时子卷保持 ro=false；完全无错误时子卷为 ro=true
+    on_read(bytes_read)：解压阶段按已读压缩字节回调（用于估算进度）
+    """
+    deadline = time.monotonic() + _restore_timeout(total_size)
+    with open(backup_path, "rb") as f_in, tempfile.TemporaryFile() as xz_err, \
+            tempfile.TemporaryFile() as recv_err:
+        logger.info("btrfs 恢复: xz -dc %s | btrfs receive -E 0 %s", backup_path, staging)
+        xz_proc = subprocess.Popen(["xz", "-dc"], stdin=f_in, stdout=subprocess.PIPE, stderr=xz_err)
+        recv_proc = None
+        try:
+            recv_proc = subprocess.Popen(
+                [BTRFS_BIN, "receive", "-E", "0", staging],
+                stdin=xz_proc.stdout, stdout=subprocess.DEVNULL, stderr=recv_err
+            )
+            xz_proc.stdout.close()
+            # 真机：备份文件截断时 xz 报错退出，而 receive -E 0 在流不完整时会原地空转、永不退出。
+            # 所以同时盯住 xz：xz 失败就立刻结束 receive；xz 正常结束后 receive 只给有限的收尾时间。
+            receive_grace_deadline = None
+            while True:
+                try:
+                    recv_proc.wait(timeout=5)
+                    break
+                except subprocess.TimeoutExpired:
+                    if time.monotonic() > deadline:
+                        raise
+                    xz_rc = xz_proc.poll()
+                    if xz_rc is not None and xz_rc != 0:
+                        recv_proc.kill()
+                        recv_proc.wait(timeout=10)
+                        break
+                    if xz_rc == 0:
+                        if receive_grace_deadline is None:
+                            receive_grace_deadline = time.monotonic() + _RECEIVE_FINISH_GRACE
+                        elif time.monotonic() > receive_grace_deadline:
+                            raise RuntimeError("解压已完成，但 btrfs receive 未能结束（已终止）")
+                    if on_read and total_size:
+                        try:
+                            # xz 继承了同一个打开文件描述，偏移量共享
+                            on_read(os.lseek(f_in.fileno(), 0, os.SEEK_CUR))
+                        except Exception:
+                            pass
+            xz_proc.wait(timeout=60)
+        except BaseException:
+            for p in (recv_proc, xz_proc):
+                if p is None:
+                    continue
+                try:
+                    p.kill()
+                    p.wait(timeout=10)
+                except Exception:
+                    pass
+            raise
+        xz_err.seek(0)
+        recv_err.seek(0)
+        xz_msg = xz_err.read().decode(errors="replace").strip()
+        recv_lines = recv_err.read().decode(errors="replace").splitlines()
+
+    trim_acl = sum(1 for line in recv_lines if _TRIM_ACL_RE.search(line))
+    other = [line for line in recv_lines
+             if line.strip() and not any(r.search(line) for r in _RECEIVE_TOLERATED_RES)]
+    logger.info("btrfs receive 结束: xz rc=%s receive rc=%s stderr %d 行（system.trim_acl %d，其他 %d）",
+                xz_proc.returncode, recv_proc.returncode, len(recv_lines), trim_acl, len(other))
+    if xz_proc.returncode != 0:
+        raise RuntimeError(f"备份文件解压失败（xz rc={xz_proc.returncode}，文件可能已损坏）: {xz_msg[:200]}")
+    if other:
+        logger.error("btrfs receive 出现意外错误:\n%s", "\n".join(other[:20]))
+        raise RuntimeError(f"btrfs receive 失败: {' | '.join(other[:3])[:300]}")
+    # 出现过被容忍的 trim_acl 错误时 receive 返回 rc=1 属正常（真机：xz rc=0、receive rc=1）；
+    # 没有任何被容忍的错误却返回非零，则视为失败
+    if recv_proc.returncode != 0 and trim_acl == 0:
+        raise RuntimeError(f"btrfs receive 失败（rc={recv_proc.returncode}）")
+    entries = os.listdir(staging)
+    if len(entries) != 1 or not os.path.isdir(os.path.join(staging, entries[0])):
+        raise RuntimeError(f"恢复产出异常（{len(entries)} 个条目）")
+    received = os.path.join(staging, entries[0])
+    # 完整性以「xz 把流完整解压完（rc=0）+ 无意外错误行」为准，不以 ro 判断：
+    # 有被容忍的错误时 receive 不执行最后的“设只读 + 写 Received UUID”，子卷保持 ro=false
+    rc, out, err = btrfs_run(["property", "get", "-ts", received, "ro"], timeout=30)
+    ro = out.strip()
+    if rc != 0 or ro not in ("ro=true", "ro=false"):
+        raise RuntimeError(f"无法读取恢复子卷属性: {(err or out).strip()[:200]}")
+    return received, ro == "ro=true"
+
+
+def _write_restored_config(container_dir, work_dir, name):
+    """恢复已有容器：沿用原 config（网络、内存限制、自启等），只把 rootfs 固定为 dir:<LXC_PATH>/<name>/rootfs；
+    原目录顶层的其他普通文件（如 fstab）一并复制。"""
+    orig = os.path.join(container_dir, "config")
+    if not os.path.isfile(orig):
+        raise RuntimeError("原容器缺少 config 文件，已中止（原容器未改动）")
+    for entry in os.listdir(container_dir):
+        src = os.path.join(container_dir, entry)
+        if entry != "config" and os.path.isfile(src) and not os.path.islink(src):
+            shutil.copy2(src, os.path.join(work_dir, entry))
+    rootfs_line = f"lxc.rootfs.path = dir:{os.path.join(LXC_PATH, name, 'rootfs')}\n"
+    with open(orig) as f:
+        lines = f.readlines()
+    out, found = [], False
+    for line in lines:
+        if line.strip().startswith("lxc.rootfs.path"):
+            if not found:
+                out.append(rootfs_line)
+            found = True
+        else:
+            out.append(line)
+    if not found:
+        out.append(rootfs_line)
+    with open(os.path.join(work_dir, "config"), "w") as f:
+        f.writelines(out)
+
+
+def restore_zfs_backup(backup_path, newname, task_key=None, on_progress=None, task_mode="restore", result=None):
+    """从 .zfs.xz 备份恢复容器（btrfs：xz -dc | btrfs receive）。
+
+    流程（任何一步失败都不动原容器 / 把原容器原样放回）：
+      1. receive 到临时目录 {LXC_PATH}/.restore-{name}-{ts}/.restore_tmp 并校验完整
+      2. 子卷可写（ro=false）直接作为 rootfs；只读（ro=true）则 snapshot 出可写 rootfs 再删除只读子卷
+      3. config：已有容器沿用原 config；新容器生成最简 config（网络由调用方 _after_create 处理）
+      4. 原容器（若存在）先 lxc-stop，挪到 {name}.bak-{ts}（config 改名 config.orig，避免被登记成容器）
+      5. 新目录就位；原 .snapshots 移入新目录；删除旧目录；原来在运行则重新启动
 
     task_key: 如果提供，进度会写到任务文件（_save_task）并通过 on_progress 回调
     task_mode: "create"（从备份创建新容器）或 "restore"（恢复已有容器），决定任务文件的 key
     on_progress(msg, pct): 进度回调，pct=-1 表示 indeterminate
+    result: 可选 dict，写入 existed（恢复前容器是否存在）/ was_running
 
     Returns: (success, error_msg_or_none)
     """
-    # 估算文件总大小（用于进度显示，恢复过程本身无法精确跟踪）
+    if result is None:
+        result = {}
     total_size = 0
     try:
         total_size = os.path.getsize(backup_path)
     except Exception:
         pass
 
-    def _update(msg, pct=-1):
+    started_at = _task_started_at(task_mode, task_key) if task_key else int(time.time())
+
+    def _update(msg, pct=-1, current=0):
         if task_key:
             task = {
                 "status": "running",
+                "started_at": started_at,
                 "msg": msg,
                 "pct": pct,          # -1 = indeterminate
                 "total_size": total_size,
-                "current_size": 0,
+                "current_size": current,
             }
             _save_task(task_mode, task_key, task)
         if on_progress:
             on_progress(msg, pct)
 
-    # 校验 xz 完整性
-    try:
-        if subprocess.run(["unxz", "-t", backup_path], capture_output=True, timeout=120).returncode != 0:
-            return False, "备份文件 xz 校验失败"
-    except FileNotFoundError:
-        pass
+    def _fail(msg):
+        logger.error("从备份恢复 %s 失败: %s", newname, msg)
+        if task_key:
+            _save_task(task_mode, task_key, {"status": "error", "msg": msg, "pct": 0,
+                                             "started_at": started_at})
+        return False, msg
 
-    _update("正在准备恢复...")
-    config_path = os.path.join(LXC_PATH, newname, "config")
+    if not validate_container_name(newname):
+        return _fail("容器名称格式无效")
     if not STORAGE_IS_BTRFS:
-        return False, "当前存储卷不是 btrfs，无法恢复 .zfs.xz 备份（仅 btrfs 卷支持）"
+        return _fail("当前存储卷不是 btrfs，无法恢复 .zfs.xz 备份（仅 btrfs 卷支持）")
 
-    # btrfs 恢复：xz -dc backup.zfs.xz | btrfs receive <staging> → rename 成 rootfs
-    dataset = f"{ZFS_BASE_DATASET}/{newname}"
-    rootfs = ds_rootfs(dataset)
-    parent_dir = os.path.dirname(rootfs)
-    staging = os.path.join(parent_dir, ".restore_tmp")
-    container_existed = os.path.isdir(os.path.join(LXC_PATH, newname))
+    container_dir = os.path.join(LXC_PATH, newname)
+    existed = os.path.isdir(container_dir)
+    result.update(existed=existed, was_running=False)
+    if existed and task_mode == "create":
+        return _fail(f"容器 {newname} 已存在")
 
+    ts = time.strftime("%Y%m%d-%H%M%S")
+    work_dir = os.path.join(LXC_PATH, f".restore-{newname}-{ts}")   # 以 . 开头，不会被当成容器登记
+    staging = os.path.join(work_dir, ".restore_tmp")
+    bak_dir = f"{container_dir}.bak-{ts}"
+    swapped = installed = was_running = False
+
+    def _on_read(done):
+        pct = min(90, done * 90 // total_size)
+        _update(f"正在解压恢复... {min(100, done * 100 // total_size)}%", pct, done)
+
+    err_msg = None
     try:
-        _update("正在解压恢复...")
-        os.makedirs(parent_dir, exist_ok=True)
-        shutil.rmtree(staging, ignore_errors=True)
-        os.makedirs(staging, exist_ok=True)
-        logger.info("btrfs 恢复: xz -dc %s | btrfs receive %s", backup_path, staging)
-        with open(backup_path, "rb") as f_in:
-            xz_proc = subprocess.Popen(
-                ["xz", "-dc"],
-                stdin=f_in, stdout=subprocess.PIPE, stderr=subprocess.PIPE
-            )
-            recv_proc = subprocess.Popen(
-                [BTRFS_BIN, "receive", staging],
-                stdin=xz_proc.stdout, stdout=subprocess.PIPE, stderr=subprocess.PIPE
-            )
-            xz_proc.stdout.close()
-            recv_out, recv_err = recv_proc.communicate(timeout=1800)
-            xz_proc.wait(timeout=30)
+        _update("正在解压恢复...", 0)
+        os.makedirs(staging)
+        received, readonly = _btrfs_receive_backup(backup_path, staging, total_size, _on_read)
 
-        if recv_proc.returncode != 0:
-            shutil.rmtree(staging, ignore_errors=True)
-            return False, f"btrfs receive 失败: {recv_err.decode(errors='replace')[:300]}"
+        _update("正在生成可写根文件系统...", 92, total_size)
+        new_rootfs = os.path.join(work_dir, "rootfs")
+        if readonly:
+            # 无任何错误时 receive 产出只读子卷：snapshot 出可写 rootfs，再删除只读子卷
+            rc, _, err = btrfs_run(["subvolume", "snapshot", received, new_rootfs], timeout=900)
+            if rc != 0:
+                raise RuntimeError(f"创建可写 rootfs 失败: {err.strip()[:300]}")
+            rc, _, err = btrfs_run(["subvolume", "delete", received], timeout=900)
+            if rc != 0:
+                raise RuntimeError(f"删除只读临时子卷失败: {err.strip()[:300]}")
+        else:
+            # 有被容忍的 trim_acl 错误时子卷本身就是可写的（ro=false），直接就位
+            os.rename(received, new_rootfs)
+        os.rmdir(staging)
 
-        entries = [e for e in os.listdir(staging)]
-        if len(entries) != 1:
-            shutil.rmtree(staging, ignore_errors=True)
-            return False, f"恢复产出异常（{len(entries)} 个条目）"
-        src_sub = os.path.join(staging, entries[0])
-        if os.path.isdir(rootfs):
-            if subvol_is(rootfs):
-                btrfs_run(["subvolume", "delete", rootfs], timeout=900)
-            else:
-                shutil.rmtree(rootfs, ignore_errors=True)
-        os.rename(src_sub, rootfs)
-        shutil.rmtree(staging, ignore_errors=True)
+        _update("正在配置容器...", 95, total_size)
+        if existed:
+            _write_restored_config(container_dir, work_dir, newname)
+        else:
+            with open(os.path.join(work_dir, "config"), "w") as f:
+                f.write("lxc.include = /usr/share/lxc/config/common.conf\n")
+                f.write("lxc.arch = linux64\n")
+                f.write(f"lxc.rootfs.path = dir:{os.path.join(container_dir, 'rootfs')}\n")
+                f.write(f"lxc.uts.name = {newname}\n")
+                f.write("lxc.apparmor.profile = unconfined\n")
+                f.write("lxc.apparmor.allow_nesting = 1\n")
 
-        # 写 config 文件
-        _update("正在配置容器...")
-        os.makedirs(os.path.join(LXC_PATH, newname), exist_ok=True)
-        with open(config_path, "w") as f:
-            f.write("lxc.include = /usr/share/lxc/config/common.conf\n")
-            f.write("lxc.arch = linux64\n")
-            f.write(f"lxc.rootfs.path = dir:{rootfs}\n")
-            f.write(f"lxc.uts.name = {newname}\n")
-            f.write("lxc.apparmor.profile = unconfined\n")
-            f.write("lxc.apparmor.allow_nesting = 1\n")
-
-        # 写最终状态
-        if task_key:
-            task = {
-                "status": "done",
-                "msg": "恢复完成",
-                "pct": 100,
-                "total_size": total_size,
-                "current_size": total_size,
-            }
-            _save_task(task_mode, task_key, task)
-            def _cleanup():
-                time.sleep(1800)
-                _delete_task(task_mode, task_key)
-            threading.Thread(target=_cleanup, daemon=True).start()
-
-        logger.info("恢复完成: %s → %s", backup_path, rootfs)
-        return True, None
+        if existed:
+            was_running = _container_running(newname)
+            result["was_running"] = was_running
+            if was_running:
+                _update("正在停止原容器...", 96, total_size)
+                run_lxc("stop", ["-n", newname, "-t", "30"], timeout=60)
+                if _container_running(newname):
+                    raise RuntimeError("无法停止原容器")
+            os.rename(container_dir, bak_dir)
+            swapped = True
+            if os.path.isfile(os.path.join(bak_dir, "config")):
+                os.rename(os.path.join(bak_dir, "config"), os.path.join(bak_dir, "config.orig"))
+        elif os.path.lexists(container_dir):
+            raise RuntimeError(f"容器目录 {container_dir} 已被占用")
+        os.rename(work_dir, container_dir)
+        installed = True
     except subprocess.TimeoutExpired:
-        shutil.rmtree(staging, ignore_errors=True)
-        if task_key:
-            _save_task(task_mode, task_key, {"status": "error", "msg": "恢复超时", "pct": 0})
-        return False, "恢复超时"
+        err_msg = "恢复超时"
     except Exception as e:
-        shutil.rmtree(staging, ignore_errors=True)
-        if not container_existed:
+        logger.exception("从备份恢复 %s 出错: %s", newname, e)
+        err_msg = f"恢复失败: {e}"
+
+    if err_msg:
+        # 回滚：原容器原样放回，删除临时目录，原来在运行则重新启动
+        if swapped and not installed:
             try:
-                zfs_destroy_dataset(dataset, recursive=True)
-            except Exception:
-                pass
-        if task_key:
-            _save_task(task_mode, task_key, {"status": "error", "msg": str(e), "pct": 0})
-        return False, f"恢复失败: {e}"
+                orig_cfg = os.path.join(bak_dir, "config.orig")
+                if os.path.isfile(orig_cfg) and not os.path.exists(os.path.join(bak_dir, "config")):
+                    os.rename(orig_cfg, os.path.join(bak_dir, "config"))
+                if not os.path.lexists(container_dir):
+                    os.rename(bak_dir, container_dir)
+                else:
+                    logger.error("回滚：%s 已存在，原容器保留在 %s，请手动处理", container_dir, bak_dir)
+            except Exception as e:
+                logger.error("回滚原容器失败（原容器在 %s）: %s", bak_dir, e)
+        try:
+            _delete_path_with_subvols(work_dir)
+        except Exception as e:
+            logger.warning("清理临时目录 %s 失败: %s", work_dir, e)
+        if was_running:
+            r = run_lxc("start", ["-d", "-n", newname], timeout=30)
+            if r.get("code") != 0:
+                logger.warning("回滚后启动原容器 %s 失败: %s", newname, r.get("stderr"))
+        return _fail(err_msg)
+
+    done_msg = "恢复完成"
+    if swapped:
+        _update("正在清理旧容器...", 98, total_size)
+        try:
+            old_snaps = os.path.join(bak_dir, SNAP_DIRNAME)
+            new_snaps = os.path.join(container_dir, SNAP_DIRNAME)
+            if os.path.isdir(old_snaps) and not os.path.lexists(new_snaps):
+                os.rename(old_snaps, new_snaps)   # 保留原有快照
+            if not _delete_path_with_subvols(bak_dir):
+                logger.warning("旧容器目录未能完全删除，请手动清理: %s", bak_dir)
+        except Exception as e:
+            logger.warning("清理旧容器目录 %s 失败: %s", bak_dir, e)
+        if was_running:
+            r = run_lxc("start", ["-d", "-n", newname], timeout=30)
+            if r.get("code") != 0:
+                logger.warning("恢复后启动容器 %s 失败: %s", newname, r.get("stderr"))
+                done_msg = "恢复完成，但启动失败，请手动启动"
+            else:
+                logger.info("恢复后容器 %s 已启动", newname)
+
+    if task_key:
+        task = {
+            "status": "done",
+            "started_at": started_at,
+            "msg": done_msg,
+            "pct": 100,
+            "total_size": total_size,
+            "current_size": total_size,
+        }
+        _save_task(task_mode, task_key, task)
+        def _cleanup():
+            time.sleep(1800)
+            _delete_task(task_mode, task_key)
+        threading.Thread(target=_cleanup, daemon=True).start()
+
+    logger.info("恢复完成: %s → %s", backup_path, container_dir)
+    return True, None
+
+
+def run_backup_restore_task(backup_path, name, task_mode="restore", net_params=None):
+    """后台线程入口（恢复已有容器 / 从备份创建新容器共用）。任何异常都写 error 任务状态，不会停在 running。
+
+    - 恢复已有容器：沿用原 config，不改网络；是否启动由 restore_zfs_backup 按原运行状态决定
+    - 新容器：生成最简 config 后走 _after_create 网络逻辑并启动
+    """
+    info = {}
+    try:
+        ok, err = restore_zfs_backup(backup_path, name, task_key=name, task_mode=task_mode, result=info)
+    except Exception as e:
+        logger.exception("从备份恢复 %s 异常: %s", name, e)
+        ok, err = False, f"恢复失败: {e}"
+    if not ok:
+        _save_task(task_mode, name, {"status": "error", "msg": err or "恢复失败", "pct": 0,
+                                     "started_at": _task_started_at(task_mode, name)})
+        return False
+    if info.get("existed"):
+        return True
+    try:
+        _after_create(name, **(net_params or {}))
+        _start_result = run_lxc("start", ["-d", "-n", name], timeout=15)
+        if _start_result["code"] != 0:
+            logger.warning("从备份创建后启动容器 %s 失败: %s", name, _start_result["stderr"])
+        else:
+            logger.info("从备份创建后容器 %s 已启动", name)
+    except Exception as e:
+        logger.exception("从备份创建 %s 后处理失败: %s", name, e)
+    return True
 
 
 def validate_container_name(name):
@@ -3112,6 +3463,9 @@ if HAS_AIOHTTP:
             return web.json_response({"success": False, "error": "容器名称格式无效"}, status=400)
         summary = await asyncio.to_thread(get_container_summary, name)
         if summary is not None:
+            task = (await asyncio.to_thread(list_container_tasks)).get(name)
+            if task:
+                summary["task"] = task
             return web.json_response({"success": True, "data": summary})
         return web.json_response({"success": False, "error": f"容器 {name} 未找到"}, status=404)
 
@@ -3201,7 +3555,10 @@ if HAS_AIOHTTP:
         if not validate_container_name(name):
             return web.json_response({"success": False, "error": "容器名称格式无效"}, status=400)
         orig_dir = os.path.join(LXC_PATH, name)
-        bak_dir = os.path.join(LXC_PATH, f"{name}.bak")
+        # 恢复/创建任务进行中时不允许删除（恢复流程会在最后替换容器目录）
+        _busy = await asyncio.to_thread(list_container_tasks)
+        if _busy.get(name, {}).get("status") == "running":
+            return web.json_response({"success": False, "error": "该容器正在从备份恢复/创建，请等待完成"}, status=409)
 
         # 托管容器：直接销毁子卷
         if container_is_zfs(name):
@@ -3236,10 +3593,9 @@ if HAS_AIOHTTP:
                         zfs_unmount_dataset(dataset, ZFS_POOL, force=True)
                         zfs_destroy_dataset(dataset, ZFS_POOL, recursive=True)
                     # 删除容器 config 目录
+                    # 只删除本容器自己的目录；同名的 <name>.bak* 可能是用户保留的原容器数据，绝不顺带删除
                     if os.path.exists(orig_dir):
                         shutil.rmtree(orig_dir, ignore_errors=True)
-                    if os.path.exists(bak_dir):
-                        shutil.rmtree(bak_dir, ignore_errors=True)
                 await async_call(_destroy_storage)
                 # 清理 /var/lib/lxc/ 下的符号链接
                 var_lxc_link = f"/var/lib/lxc/{name}"
@@ -3277,18 +3633,16 @@ if HAS_AIOHTTP:
                     break
             except Exception:
                 continue
-        snap_ref = os.path.join(orig_dir, "lxc_snapshots")
-        if os.path.isfile(snap_ref):
-            if os.path.exists(bak_dir):
-                shutil.rmtree(bak_dir)
-            os.rename(orig_dir, bak_dir)
-            os.unlink(os.path.join(bak_dir, "lxc_snapshots"))
-            r = await async_run_lxc("destroy", ["-n", f"{name}.bak", "-f"], timeout=300)
-        else:
-            r = await async_run_lxc("destroy", ["-n", name, "-f"], timeout=300)
+        # 原来：有 lxc_snapshots 时把目录改名成 <name>.bak 再 lxc-destroy -n <name>.bak —— 该名字没在
+        # /var/lib/lxc 登记，destroy 必然失败，容器就以 .bak 名字从列表消失；还会 rmtree 已有的 <name>.bak。
+        # 现在直接对容器本身 destroy，带快照时用 -s 连同 LXC 快照一起删除；不对任何 .bak* 名称操作。
+        destroy_args = ["-n", name, "-f"]
+        if os.path.isfile(os.path.join(orig_dir, "lxc_snapshots")):
+            destroy_args.append("-s")
+        r = await async_run_lxc("destroy", destroy_args, timeout=300)
         if r["code"] not in (0, -1):
             logger.warning("lxc-destroy %s 返回非零: %s", name, r["stderr"])
-        if r["code"] not in (0, -1) and (os.path.exists(orig_dir) or os.path.exists(bak_dir)):
+        if r["code"] not in (0, -1) and os.path.exists(orig_dir):
             return web.json_response({"success": False, "error": r["stderr"] or f"删除 {name} 失败"}, status=500)
 
         destroyed_count = 0
@@ -4103,6 +4457,8 @@ if HAS_AIOHTTP:
         backup_name = body.get("backup_name", "")
         if not name or not backup_name:
             return web.json_response({"success": False, "error": "name 和 backup_name 为必填"}, status=400)
+        if not validate_container_name(name):
+            return web.json_response({"success": False, "error": "容器名称格式无效"}, status=400)
         settings = load_settings()
         parsed = parse_backup_filename(backup_name)
         if not parsed:
@@ -4140,34 +4496,15 @@ if HAS_AIOHTTP:
         _save_task("create", name, {
             "status": "running",
             "msg": "正在准备创建容器...",
+            "started_at": int(time.time()),
             "pct": -1,
             "total_size": total_size,
             "current_size": 0,
         })
 
-        def _do_create():
-            ok, err = restore_zfs_backup(backup_path, name, task_key=name, task_mode="create")
-            if not ok:
-                _save_task("create", name, {"status": "error", "msg": err, "pct": 0})
-                dataset = f"{ZFS_BASE_DATASET}/{name}"
-                try:
-                    zfs_destroy_dataset(dataset, recursive=True)
-                except Exception:
-                    pass
-                if os.path.isdir(target_dir):
-                    shutil.rmtree(target_dir, ignore_errors=True)
-            else:
-                # 成功后重启容器
-                network_type = body.get("network_type") or "bridge"
-                _after_create(name, **_net_params_from_body(body))
-                # 启动容器
-                _start_result = run_lxc("start", ["-d", "-n", name], timeout=15)
-                if _start_result["code"] != 0:
-                    logger.warning("创建后启动容器 %s 失败: %s", name, _start_result["stderr"])
-                else:
-                    logger.info("创建后容器 %s 已启动", name)
-
-        threading.Thread(target=_do_create, daemon=True).start()
+        # 失败时 restore_zfs_backup 自行清理临时目录（目标目录只在最后一步才就位），这里不再 rmtree 目标目录
+        threading.Thread(target=run_backup_restore_task, daemon=True,
+                         args=(backup_path, name, "create", _net_params_from_body(body))).start()
         return web.json_response({
             "success": True,
             "message": f"已从备份 {backup_name} 创建容器 {name}",
@@ -4849,20 +5186,8 @@ if HAS_AIOHTTP:
         if _prev and _prev.get("status") == "running":
             return web.json_response({"success": False, "error": "已有该容器的恢复任务在进行中"}, status=409)
 
-        target_dir = os.path.join(LXC_PATH, newname)
-        if os.path.isdir(target_dir):
-            await async_run_lxc("stop", ["-n", newname], timeout=15)
-            bak_dir = f"{target_dir}.bak"
-            try:
-                os.rename(target_dir, bak_dir)
-                snap_ref = os.path.join(bak_dir, "lxc_snapshots")
-                if os.path.isfile(snap_ref):
-                    os.unlink(snap_ref)
-                await async_run_lxc("destroy", ["-n", f"{newname}.bak", "-f"], timeout=30)
-            except Exception as e:
-                if os.path.isdir(bak_dir) and not os.path.isdir(target_dir):
-                    os.rename(bak_dir, target_dir)
-                return web.json_response({"success": False, "error": f"无法移除原有容器: {e}"}, status=500)
+        # 不在这里停止/挪走原容器：restore_zfs_backup 先恢复到临时目录并校验成功，
+        # 才停止原容器并替换；任一步失败都把原容器原样放回
 
         # 写初始任务文件
         total_size = 0
@@ -4873,35 +5198,15 @@ if HAS_AIOHTTP:
         _save_task("restore", newname, {
             "status": "running",
             "msg": "正在准备恢复...",
+            "started_at": int(time.time()),
             "pct": -1,
             "total_size": total_size,
             "current_size": 0,
         })
 
-        def _do_restore():
-            ok, err = restore_zfs_backup(backup_path, newname, task_key=newname)
-            if not ok:
-                _save_task("restore", newname, {"status": "error", "msg": err, "pct": 0})
-                # 同步清理残留
-                dataset = f"{ZFS_BASE_DATASET}/{newname}"
-                try:
-                    zfs_destroy_dataset(dataset, recursive=True)
-                except Exception:
-                    pass
-                if os.path.isdir(target_dir):
-                    shutil.rmtree(target_dir, ignore_errors=True)
-            else:
-                # restore_zfs_backup 内部已写 done 状态，这里补充启动容器
-                network_type = body.get("network_type") or "bridge"
-                _after_create(newname, network_type)
-                # 启动容器
-                _start_result = run_lxc("start", ["-d", "-n", newname], timeout=15)
-                if _start_result["code"] != 0:
-                    logger.warning("恢复后启动容器 %s 失败: %s", newname, _start_result["stderr"])
-                else:
-                    logger.info("恢复后容器 %s 已启动", newname)
-
-        threading.Thread(target=_do_restore, daemon=True).start()
+        # 恢复已有容器沿用原 config、按原运行状态决定是否启动；恢复成新名字时才走 _after_create 网络逻辑
+        threading.Thread(target=run_backup_restore_task, daemon=True,
+                         args=(backup_path, newname, "restore", _net_params_from_body(body))).start()
         return web.json_response({
             "success": True,
             "message": f"恢复已开始",
@@ -4920,6 +5225,16 @@ if HAS_AIOHTTP:
         if not task:
             return web.json_response({"success": False, "error": "没有进行中的恢复任务"})
         return web.json_response({"success": True, "data": task})
+
+    async def handle_clear_task(request):
+        """DELETE /api/lxc/{name}/task — 清除（“知道了”）失败的恢复/创建任务；进行中的任务拒绝（409）"""
+        name = request.match_info["name"]
+        if not validate_container_name(name):
+            return web.json_response({"success": False, "error": "容器名称格式无效"}, status=400)
+        ok, status, msg = await asyncio.to_thread(clear_container_task, name)
+        if not ok:
+            return web.json_response({"success": False, "error": msg}, status=status)
+        return web.json_response({"success": True, "message": msg})
 
     # ── Container Migration ──
     async def handle_migrate(request):
@@ -5201,6 +5516,7 @@ if HAS_AIOHTTP:
             ("POST", "/api/lxc/{name}/backup/{file}/restore", handle_restore_backup),
             ("GET", "/api/lxc/{name}/restore/{file}/progress", handle_restore_progress),
             ("GET", "/api/lxc/create/{name}/progress", handle_create_progress),
+            ("DELETE", "/api/lxc/{name}/task", handle_clear_task),
             ("POST", "/api/lxc/{name}/migrate", handle_migrate),
             ("PUT", "/api/lxc/{name}/description", handle_set_description),
             ("DELETE", "/api/lxc/{name}/description", handle_del_description),
@@ -5262,6 +5578,10 @@ def main():
         register_existing_containers()
     except Exception as e:
         logger.warning("登记已有容器失败: %s", e)
+    try:
+        mark_interrupted_container_tasks()
+    except Exception as e:
+        logger.warning("检查未完成的恢复任务失败: %s", e)
 
     if HAS_AIOHTTP:
         server_app = web.Application()
