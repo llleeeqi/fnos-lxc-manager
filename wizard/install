@@ -4,7 +4,7 @@
         "items": [
             {
                 "type": "tips",
-                "helpText": "FnLxc 将自动检查并安装 LXC 系统组件（lxc、lxc-templates、lxcfs），配置网络桥接和 NAT 转发。存储和网络设置可在安装后进入设置页面进行配置。"
+                "helpText": "安装时只补装缺少的运行组件：lxc、lxcfs、python3-aiohttp（不装推荐包）。安装前会先模拟一遍，只要会移除任何现有系统包就取消安装，系统不做改动。lxc 自带的 lxcbr0 NAT 网桥保持 Debian 默认。存储卷和网络在安装后的设置页面里配置。"
             }
         ]
     }

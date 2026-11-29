@@ -86,7 +86,7 @@ APP_ROOT = os.path.normpath(os.environ.get("TRIM_APPDEST", os.path.join(os.path.
 UI_DIR = os.path.join(APP_ROOT, "ui")
 
 # 版本号：build.sh 把 manifest 的 version 写进 app/.version，优先读它；常量只是兜底
-APP_VERSION_FALLBACK = "2.6.4"
+APP_VERSION_FALLBACK = "2.6.9"
 
 
 def _read_app_version():
@@ -1548,7 +1548,8 @@ def container_stats(rows):
         pass
     return {"total": len(rows), "running": running, "frozen": frozen,
             "stopped": len(rows) - running - frozen, "snapshots": snapshots,
-            "backups": backups, "lxc_path": LXC_PATH, "lxc_version": ""}
+            "backups": backups, "lxc_path": LXC_PATH, "lxc_version": "",
+            "storage_volume": ZFS_POOL or ""}  # 仅供概览「存储位置」展示
 
 
 def read_rootfs_os(rootfs):
@@ -2263,6 +2264,38 @@ def ensure_lxc_symlink(name):
         logger.warning("创建符号链接失败: %s", e)
 
 
+def register_existing_containers(default_root="/var/lib/lxc"):
+    """把 LXC_PATH 下已有容器重新登记到 /var/lib/lxc（与 ensure_lxc_symlink 相同的符号链接）。
+
+    /var/lib/lxc 在系统盘上：重装 fnOS 或切换 LXC_PATH 后链接会丢失，而容器数据仍在存储卷里，
+    LXC 命令（不带 -P）和开机自启都找不到它们。这里只补“缺失”的链接：
+    名称必须合法、目录里必须有 config，/var/lib/lxc 下已存在的同名文件/目录/链接一律不动。
+    """
+    if os.geteuid() != 0 or not os.path.isdir(LXC_PATH) or not os.path.isdir(default_root):
+        return []
+    added = []
+    try:
+        names = sorted(os.listdir(LXC_PATH))
+    except OSError as e:
+        logger.warning("扫描已有容器失败: %s", e)
+        return added
+    for name in names:
+        container_dir = os.path.join(LXC_PATH, name)
+        link = os.path.join(default_root, name)
+        if (not validate_container_name(name) or os.path.islink(container_dir)
+                or not os.path.isfile(os.path.join(container_dir, "config"))
+                or os.path.lexists(link)):
+            continue
+        try:
+            os.symlink(container_dir, link)
+            added.append(name)
+        except OSError as e:
+            logger.warning("登记容器 %s 失败: %s", name, e)
+    if added:
+        logger.info("已重新登记已有容器到 %s: %s", default_root, ", ".join(added))
+    return added
+
+
 def get_container_config_path(name):
     return os.path.join(LXC_PATH, name, "config")
 
@@ -2749,7 +2782,9 @@ def get_cpu_info():
 # 注意：这里更新的是宿主机上的 lxc 系统包，不是本应用自身。
 LXC_UPGRADE_PACKAGES = ["lxc", "lxc-templates", "lxcfs", "liblxc-common", "liblxc1"]
 # host_environment.py 安装时记录本应用新装的系统包及版本；版本变化后“卸载并清理 LXC 环境”会被拒绝
-HOST_PACKAGE_LEDGER = os.path.join(os.path.dirname(SETTINGS_FILE), "host-packages.json")
+# 包归属账本：新版放在 /var/lib/lxcmanager（升级不丢），旧版在 @appconf
+HOST_PACKAGE_LEDGERS = ("/var/lib/lxcmanager/host-packages.json",
+                        os.path.join(os.path.dirname(SETTINGS_FILE), "host-packages.json"))
 _LXC_UPGRADE_LOG_MAX = 2000          # 任务文件里最多保留的输出行数
 _LXC_UPGRADE_TIMEOUT = 1800          # apt-get install 总超时（秒）
 _lxc_upgrade_lock = threading.Lock()
@@ -2860,10 +2895,15 @@ def _refresh_private_mirror_template():
 
 def _ledger_packages_changed(before, after):
     """返回安装记录里登记过、且本次升级改变了版本的包名列表（读不到记录则返回空）"""
-    try:
-        with open(HOST_PACKAGE_LEDGER, encoding="utf-8") as f:
-            owned = json.load(f).get("packages", {})
-    except Exception:
+    owned = None
+    for path in HOST_PACKAGE_LEDGERS:
+        try:
+            with open(path, encoding="utf-8") as f:
+                owned = json.load(f).get("packages", {})
+            break
+        except Exception:
+            continue
+    if owned is None:
         return []
     changed = []
     for name in owned:
@@ -2892,7 +2932,8 @@ def _lxc_upgrade_worker():
     proc = None
     killer = None
     try:
-        argv = ["/usr/bin/apt-get", "install", "-y", "--only-upgrade",
+        # --no-install-recommends：升级时不顺带装入新的推荐包（与安装阶段的最小化原则一致）
+        argv = ["/usr/bin/apt-get", "install", "-y", "--only-upgrade", "--no-install-recommends",
                 # 配置文件冲突时保留本地版本，否则 dpkg 会停下来问（stdin 是 /dev/null，直接失败）
                 "-o", "Dpkg::Options::=--force-confdef",
                 "-o", "Dpkg::Options::=--force-confold"] + LXC_UPGRADE_PACKAGES
@@ -3840,7 +3881,7 @@ if HAS_AIOHTTP:
         except Exception as e:
             return web.json_response({"success": False, "error": f"无效的请求数据: {e}"}, status=400)
         name = str(body.get("name") or "")
-        template = str(body.get("template") or "sshd")
+        template = str(body.get("template") or "")
         release = str(body.get("release") or "")
         arch = str(body.get("arch") or "amd64")
         if not name:
@@ -4145,16 +4186,13 @@ if HAS_AIOHTTP:
 
     # ── Templates ──
     async def handle_templates(request):
-        """GET /api/lxc/templates — 返回可用模板列表（lxc-download + 本地模板）"""
-        tmpl_dir = "/usr/share/lxc/templates"
+        """GET /api/lxc/templates — 返回可用模板列表（lxc-download 发行版）"""
         # lxc-download 支持的发行版（对应官方 lxc-download 模板）
         download_distros = [
             "ubuntu", "debian", "centos", "alpine", "fedora", "almalinux",
             "opensuse", "archlinux", "gentoo", "oracle", "rockylinux", "void",
             "kali", "nixos", "openwrt", "freebsd",
         ]
-        # fnOS 本地模板
-        local_templates = ["sshd", "busybox"]
 
         settings = load_settings()
         mirror = settings.get("lxc_mirror", "https://images.linuxcontainers.org")
@@ -4177,23 +4215,9 @@ if HAS_AIOHTTP:
                 "note": f"📥 通过 {mirror_host} 下载",
             })
 
-        # 2. 本地模板
-        if os.path.isdir(tmpl_dir):
-            for f in sorted(os.listdir(tmpl_dir)):
-                if f.startswith("lxc-"):
-                    name = f[4:]
-                    if name in local_templates:
-                        templates.append({
-                            "name": name,
-                            "os": name.capitalize(),
-                            "release": "",
-                            "arch": "amd64",
-                            "available": True,
-                            "cached": True,
-                            "local": True,
-                            "template_type": "local",
-                            "note": "本地模板",
-                        })
+        # 不再列出 /usr/share/lxc/templates 下的 sshd / busybox：handle_create 只支持
+        # lxc-download 发行版，列出来也只会创建失败；sshd 还依赖不再安装的 lxc-templates 包。
+        # 本地 rootfs 缓存走“从本地模板创建”（/api/lxc/templates/local）。
 
         return web.json_response({"success": True, "data": templates})
     async def handle_template_versions(request):
@@ -5059,6 +5083,8 @@ if HAS_AIOHTTP:
         ZFS_POOL = (s.get("zfs_pool") or _volume_name(LXC_PATH)) if STORAGE_IS_BTRFS else (s.get("zfs_pool") or "")
         logger.info("存储后端判定: LXC_PATH=%s fs=%s btrfs=%s pool=%s",
                     LXC_PATH, _fs or "unknown", STORAGE_IS_BTRFS, ZFS_POOL or "(空)")
+        # 新路径下若已有容器（例如重装后重新选卷），补登记到 /var/lib/lxc
+        await async_call(register_existing_containers)
 
         return web.json_response({"success": True, "data": s, "message": "设置已保存"})
 
@@ -5232,6 +5258,10 @@ def main():
         sync_settings_mirror()
     except Exception as e:
         logger.warning("同步设置镜像失败: %s", e)
+    try:
+        register_existing_containers()
+    except Exception as e:
+        logger.warning("登记已有容器失败: %s", e)
 
     if HAS_AIOHTTP:
         server_app = web.Application()

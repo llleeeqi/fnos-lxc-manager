@@ -41,7 +41,7 @@
 ## 安装
 
 1. 去 [**Releases**](https://github.com/llleeeqi/fnos-lxc-manager/releases) 下载 `lxcmanager-x86-<版本>.fpk`（或者克隆仓库自己跑 `bash build.sh` 打包，产物在 `dist/`）。
-2. 飞牛桌面 → **应用中心** → 左下角 **手动安装**，上传 `.fpk` 安装（首次安装会自动在后台 `apt install lxc lxc-templates lxcfs bridge-utils`）。
+2. 飞牛桌面 → **应用中心** → 左下角 **手动安装**，上传 `.fpk` 安装。首次安装只会补装缺少的 `lxc`、`lxcfs`、`python3-aiohttp`（`--no-install-recommends`，不装推荐包）；安装前先用 `apt-get -s` 模拟，**只要会移除任何现有系统包就整体取消**并在提示里列出包名。应用以 root 运行（`config/privilege`），不创建系统账号、不写 sudoers；装上 `lxc` 后 Debian 默认启用的 `lxc-net`（`lxcbr0` NAT 网桥）保持原样。
 3. 打开应用，选一下存放容器的 Btrfs 存储卷（如 `/vol1`），去「镜像模板」下个系统模板就能创建容器了。
 
 ## 文档目录

@@ -119,8 +119,8 @@ do_start()
     #   su -s /bin/bash "$service_user" -c './fnlxc_server' || ./fnlxc_server
     # 真机上 su 分支每次都因 socket 目录（${TRIM_APPDEST}）对服务账号不可写而 PermissionError 退出，
     # 再回落 root，日志里只多出一段常驻 Traceback；而且 btrfs/xz/rsync/ovs-vsctl/apt-get 都需要 root，
-    # 服务账号在这里给不了真正的隔离。install_callback 仍创建账号与 sudoers、uninstall_callback 仍负责清理，
-    # 两者与这里互不冲突（后端非 root 手动调试时 run_lxc 会自动走 sudo -n）。
+    # 服务账号在这里给不了真正的隔离。因此 install_callback 不再创建账号与 sudoers；
+    # uninstall_callback 仍按归属校验清理旧版本留下的（后端非 root 手动调试时 run_lxc 会自动走 sudo -n）。
     (
         export TRIM_SERVICE_SOCKET="${SOCKET_PATH}"
         export TRIM_APPDEST="${TRIM_APPDEST}"

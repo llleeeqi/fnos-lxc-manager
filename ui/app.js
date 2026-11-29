@@ -164,31 +164,38 @@ async function loadDashboard() {
     const { data: d } = await sys('/stats');
     if (generation !== dashboardGeneration) return;
     const lxcAvailable = Boolean(d.lxc_version);
+    const count = (state, n, label) =>
+      `<button type="button" class="stat-link" onclick="gotoContainers('${state}')"><b>${Number(n) || 0}</b> ${label}</button>`;
+    const volume = d.storage_volume ? `存储空间 ${d.storage_volume}` : '容器存储';
     grid.innerHTML = `
       <section class="overview-card overview-status ${lxcAvailable ? 'is-ready' : ''}">
-        <span class="overview-emblem">${iconMarkup('container')}</span>
-        <p class="card-caption">LXC 管理服务</p>
-        <h3>${lxcAvailable ? '服务在线' : '未读取到 LXC 版本'}</h3>
-        <div class="overview-counts">
-          <button type="button" onclick="gotoContainers('')"><strong>${d.total}</strong>全部容器</button>
-          <button type="button" onclick="gotoContainers('running')"><strong>${d.running}</strong>运行中</button>
-          <button type="button" onclick="gotoContainers('stopped')"><strong>${d.stopped}</strong>已停止</button>
-          <button type="button" onclick="gotoContainers('frozen')"><strong>${d.frozen}</strong>已冻结</button>
-        </div>
+        <span class="overview-emblem" aria-hidden="true">${iconMarkup(lxcAvailable ? 'check' : 'container')}</span>
+        <div class="overview-card-head"><div>
+          <h3>${lxcAvailable ? '运行正常' : '运行异常'}</h3>
+          <p class="card-caption">${lxcAvailable ? 'LXC 管理服务在线，容器状态读取正常' : '未读取到宿主 LXC 版本，请检查 LXC 是否已安装'}</p>
+        </div></div>
+        <ul class="overview-stats">
+          <li>${iconMarkup('container')}<span>共 ${count('', d.total, '个容器')}；${count('running', d.running, '个运行中')}</span></li>
+          <li>${iconMarkup('power')}<span>${count('stopped', d.stopped, '个已停止')}；${count('frozen', d.frozen, '个已冻结')}</span></li>
+          <li>${iconMarkup('images')}<span>共 <b>${Number(d.snapshots) || 0}</b> 个快照；<b>${Number(d.backups) || 0}</b> 份备份</span></li>
+        </ul>
       </section>
-      <section class="overview-card overview-system">
-        <div class="section-heading"><h3>系统信息</h3><button class="icon-btn" title="打开设置" aria-label="打开设置" onclick="switchTab('settings')">${iconMarkup('settings')}</button></div>
-        <dl class="overview-meta">
-          <div><dt>容器存储</dt><dd title="${escAttr(esc(d.lxc_path || ''))}">${esc(d.lxc_path || '—')}</dd></div>
-          <div><dt>LXC 版本</dt><dd style="display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-end;gap:6px">
-            <span>${esc(d.lxc_version || '—')}</span>
+      <section class="overview-card overview-service">
+        <div class="overview-card-head"><div>
+          <h3>LXC 服务</h3>
+          <p class="card-caption">宿主机 LXC 运行环境、存储与版本</p>
+        </div></div>
+        <dl class="service-rows">
+          <div class="service-row"><dt>存储位置</dt><dd title="${escAttr(esc(d.lxc_path || ''))}">${iconMarkup('images')}<strong>${esc(volume)}</strong><span>${esc(d.lxc_path || '—')}</span>
+            <button type="button" class="icon-btn" title="修改存储设置" aria-label="修改存储设置" onclick="switchTab('settings')">${iconMarkup('edit')}</button></dd></div>
+          <div class="service-row"><dt>LXC 版本</dt><dd>
+            <strong>${esc(d.lxc_version || '—')}</strong>
             <span id="lxc-update-area" class="text-muted"></span>
             <button type="button" class="btn btn-sm btn-secondary" id="lxc-check-btn" onclick="checkLxcUpdate(true)">检查更新</button>
           </dd></div>
-          <div><dt>应用版本</dt><dd id="overview-app-version">${appVersion ? esc('v' + appVersion) : '—'}</dd></div>
-          <div><dt>CPU</dt><dd id="overview-cpus">—</dd></div>
-          <div><dt>网络接口</dt><dd id="overview-interfaces">—</dd></div>
-          <div><dt>数据保护</dt><dd>${d.snapshots} 个快照 · ${d.backups} 份备份</dd></div>
+          <div class="service-row"><dt>应用版本</dt><dd id="overview-app-version">${appVersion ? esc('v' + appVersion) : '—'}</dd></div>
+          <div class="service-row"><dt>CPU</dt><dd id="overview-cpus">—</dd></div>
+          <div class="service-row"><dt>网络接口</dt><dd id="overview-interfaces" class="iface-list">—</dd></div>
         </dl>
       </section>`;
     document.getElementById('header-stats').textContent = `${d.running} / ${d.total} 运行`;
@@ -664,6 +671,14 @@ function containerLabels(c) {
   };
 }
 
+// "Debian GNU/Linux 13 (trixie)" → "Debian 13"；仅用于列表展示
+function shortOsName(os, release) {
+  let s = String(os || '').replace(/GNU\/Linux/i, '').replace(/\s*\(.*?\)\s*/g, ' ').replace(/\s+LTS\b/i, ' LTS').replace(/\s+/g, ' ').trim();
+  if (!s) return '—';
+  if (release && !s.includes(release)) s += ' ' + release;
+  return s;
+}
+
 function containerGlyph(state) {
   return `<span class="container-glyph ${stateClass(state)}">${iconMarkup('container')}<i aria-hidden="true"></i></span>`;
 }
@@ -762,9 +777,10 @@ function renderContainers() {
         <span class="row-content">
           <span class="row-primary"><strong>${esc(c.name)}</strong><span class="row-state ${stateClass(c.state)}">${esc(fmtState(c.state))}</span></span>
           <span class="row-metrics">
-            ${ip ? `<span class="row-address">${esc(ip)}</span>` : ''}
-            <span>内存 <b data-value="memory">${labels.memory}</b></span><span>CPU <b data-value="cpu">${labels.cpu}</b></span>
-            <span>磁盘 <b data-value="disk">${labels.disk}</b></span>
+            <span>系统: <b>${esc(shortOsName(c.os, c.release))}</b></span>
+            ${ip ? `<span class="row-address">IP: <b>${esc(ip)}</b></span>` : ''}
+            <span>内存: <b data-value="memory">${labels.memory}</b></span><span>CPU: <b data-value="cpu">${labels.cpu}</b></span>
+            <span>磁盘: <b data-value="disk">${labels.disk}</b></span>
             ${c.state === 'running' ? `<span><b class="rate-up">↑</b> <b data-value="tx">${labels.tx}</b></span><span><b class="rate-down">↓</b> <b data-value="rx">${labels.rx}</b></span>` : ''}
           </span>
         </span>
@@ -1107,10 +1123,14 @@ async function execCommand() {
 // ═══════════ CONTAINER DETAIL MODAL ═══════════
 
 let detailOpen = false, detailContainer = null, detailFocus = null, activeDetailTab = 'info';
+// 顶部 Tab（Docker 式：信息概览 / 信息监控 / … / 设置）；「设置」下再分常规、资源限制、网络、配置文件
 const DETAIL_TABS = [
-  ['info', '信息概览'], ['monitor', '信息监控'],
-  ['meta', '常规'], ['limits', '资源限制'], ['network', '网络'], ['config', '配置文件'], ['snapshots', '快照'], ['backups', '备份']
+  ['info', '信息概览'], ['monitor', '信息监控'], ['snapshots', '快照'], ['backups', '备份'], ['meta', '设置']
 ];
+const DETAIL_SETTINGS = [['meta', '常规'], ['limits', '资源限制'], ['network', '网络'], ['config', '配置文件']];
+function detailTopTab(section) {
+  return DETAIL_SETTINGS.some(([id]) => id === section) ? 'meta' : section;
+}
 
 function openDetail(name, tab = 'info') {
   if (!detailOpen) detailFocus = document.activeElement;
@@ -1188,14 +1208,15 @@ async function showDetailTab(section) {
   const current = document.getElementById('modal-body');
   if (!detailOpen || !current) return;
   activeDetailTab = section;
+  const top = detailTopTab(section);
   document.querySelectorAll('#container-modal .detail-tab').forEach(button => {
-    const isCurrent = button.dataset.detail === section;
+    const isCurrent = button.dataset.detail === top;
     button.classList.toggle('active', isCurrent);
     button.setAttribute('aria-selected', String(isCurrent));
     button.tabIndex = isCurrent ? 0 : -1;
   });
   const panel = current.cloneNode(false);
-  panel.setAttribute('aria-labelledby', 'detail-tab-' + section);
+  panel.setAttribute('aria-labelledby', 'detail-tab-' + top);
   current.replaceWith(panel);
   if (section === 'monitor') {
     panel.innerHTML = '<section class="metrics-panel" id="detail-metrics"><div class="metrics-toolbar"><p class="metrics-status">等待采样</p></div><div class="metrics-grid"></div></section>';
@@ -1203,24 +1224,41 @@ async function showDetailTab(section) {
     return;
   }
   syncMetricsView();
-  panel.innerHTML = '<div class="loading-state"><div class="spinner"></div><p>正在加载…</p></div>';
+  // 「设置」分组：上方二级切换，内容渲染进 pane（各 render 函数照旧整块写 innerHTML）
+  let pane = panel;
+  if (top === 'meta') {
+    panel.innerHTML = `<div class="detail-subnav" role="group" aria-label="设置分类">${DETAIL_SETTINGS.map(([id, text]) =>
+      `<button type="button" class="${id === section ? 'active' : ''}" aria-pressed="${id === section}" onclick="showDetailTab('${id}')">${text}</button>`).join('')}</div><div class="detail-pane"></div>`;
+    pane = panel.querySelector('.detail-pane');
+  }
+  pane.innerHTML = '<div class="loading-state"><div class="spinner"></div><p>正在加载…</p></div>';
   try {
     switch (section) {
-      case 'info': await renderDetailInfo(panel); break;
-      case 'meta': await renderDetailMeta(panel); break;
-      case 'config': await renderDetailConfig(panel); break;
-      case 'snapshots': await renderDetailSnapshots(panel); break;
-      case 'backups': await renderDetailBackups(panel); break;
-      case 'network': await renderDetailNetwork(panel); break;
-      case 'limits': await renderDetailLimits(panel); break;
+      case 'info': await renderDetailInfo(pane); break;
+      case 'meta': await renderDetailMeta(pane); break;
+      case 'config': await renderDetailConfig(pane); break;
+      case 'snapshots': await renderDetailSnapshots(pane); break;
+      case 'backups': await renderDetailBackups(pane); break;
+      case 'network': await renderDetailNetwork(pane); break;
+      case 'limits': await renderDetailLimits(pane); break;
     }
   } catch (e) {
-    panel.innerHTML = `<div class="empty-state"><h3>加载失败</h3><p>${esc(e.message)}</p></div>`;
+    pane.innerHTML = `<div class="empty-state"><h3>加载失败</h3><p>${esc(e.message)}</p></div>`;
   }
 }
 
-function detailFields(fields) {
-  return `<dl class="detail-field-grid">${fields.map(([label, value]) => `<div><dt>${label}</dt><dd>${esc(value ?? '—')}</dd></div>`).join('')}</dl>`;
+// Docker 式分组表格：每 4 个字段一张表，表头浅灰（字段名）+ 一行值
+function detailFields(fields, perRow = 4) {
+  const tables = [];
+  for (let i = 0; i < fields.length; i += perRow) {
+    const chunk = fields.slice(i, i + perRow);
+    while (chunk.length < perRow) chunk.push(['', '']);
+    tables.push(`<table class="kv-table">
+      <thead><tr>${chunk.map(([label]) => `<th scope="col">${esc(label)}</th>`).join('')}</tr></thead>
+      <tbody><tr>${chunk.map(([label, value]) => `<td>${label ? esc(value ?? '—') : ''}</td>`).join('')}</tr></tbody>
+    </table>`);
+  }
+  return `<div class="kv-table-wrap">${tables.join('')}</div>`;
 }
 
 async function renderDetailInfo(panel) {
@@ -1237,12 +1275,18 @@ async function renderDetailInfo(panel) {
         ['权限模式', c.privileged ? '特权' : '无特权'], ['自动启动', c.autostart ? '开启' : '关闭'],
         ['架构', c.arch || '—'], ['运行时长', c.uptime || '—'], ['创建时间', created], ['PID', c.pid || '—']
       ])}
-      ${c.description ? `<p class="detail-description">${esc(c.description)}</p>` : ''}
+      ${c.description ? `<p class="detail-description"><span>描述</span>${esc(c.description)}</p>` : ''}
     </section>
     <section class="detail-block">
-      <h4>网络与存储</h4>
+      <h4>网络</h4>
       ${detailFields([
         ['IPv4 地址', (c.ipv4 || []).join(' · ') || '—'], ['IPv6 地址', (c.ipv6 || []).join(' · ') || '—'],
+        ['MAC 地址', c.mac || '—']
+      ], 3)}
+    </section>
+    <section class="detail-block">
+      <h4>存储</h4>
+      ${detailFields([
         ['磁盘占用', fmtDisk(c.disk_used)], ['存储后端', c.backend_type === 'btrfs' ? 'btrfs' : '目录'],
         ['快照', String(c.snapshots || 0)], ['备份', String(c.backups || 0)]
       ])}
@@ -1312,7 +1356,7 @@ async function renderDetailConfig(body) {
     <p class="info-text">编辑容器配置文件。保存后将重启容器生效。</p>
     <textarea id="config-editor" class="config-editor" spellcheck="false">${esc(lines.join('\n'))}</textarea>
     <div class="form-actions" style="margin-top:12px">
-      <button class="btn btn-primary" onclick="saveConfig()">💾 保存配置</button>
+      <button class="btn btn-primary" onclick="saveConfig()">保存配置</button>
     </div>`;
 }
 
@@ -1336,7 +1380,7 @@ async function renderDetailSnapshots(body) {
     <div class="detail-section">
       <div class="section-header">
         <h4>快照列表 (${snaps.length})</h4>
-        <button class="btn btn-sm btn-primary" onclick="createSnapshot()">📸 创建快照</button>
+        <button class="btn btn-sm btn-primary" onclick="createSnapshot()">创建快照</button>
       </div>
       ${snaps.length === 0 ? '<p class="info-text">暂无快照</p>' : snaps.map(s => `
         <div class="list-item">
@@ -1397,7 +1441,7 @@ async function renderDetailBackups(body) {
     <div class="detail-section">
       <div class="section-header">
         <h4>备份列表 (${backups.length})</h4>
-        <button class="btn btn-sm btn-primary" onclick="createBackup()">💾 创建备份</button>
+        <button class="btn btn-sm btn-primary" onclick="createBackup()">创建备份</button>
       </div>
       ${backups.length === 0 ? '<p class="info-text">暂无备份</p>' : backups.map(b => `
         <div class="list-item">
@@ -1534,7 +1578,7 @@ async function renderDetailLimits(body) {
           <div class="range-labels"><span>64 MB</span><span>16384 MB</span></div>
         </div>
         <div style="margin-top:20px;display:flex;gap:10px;">
-          <button class="btn btn-primary" onclick="saveLimits()">💾 保存限制</button>
+          <button class="btn btn-primary" onclick="saveLimits()">保存限制</button>
           <button class="btn btn-secondary" onclick="showDetailTab('info')">取消</button>
         </div>
       </div>
@@ -1566,7 +1610,7 @@ function showBackupProgressModal(name) {
     modal.innerHTML = `
       <div class="modal-content" style="max-width:480px">
         <div class="modal-header">
-          <h3>💾 备份中...</h3>
+          <h3>备份中…</h3>
         </div>
         <div class="modal-body">
           <div class="backup-progress-info">
@@ -1686,7 +1730,7 @@ function showRestoreProgressModal(file, newname, mode) {
     modal.innerHTML = `
       <div class="modal-content" style="max-width:480px">
         <div class="modal-header">
-          <h3 id="bprog-title">💾 恢复中...</h3>
+          <h3 id="bprog-title">恢复中…</h3>
         </div>
         <div class="modal-body">
           <div class="backup-progress-info">
@@ -1715,8 +1759,8 @@ function showRestoreProgressModal(file, newname, mode) {
   const titleEl = document.getElementById('bprog-title');
   if (titleEl) {
     titleEl.textContent = mode === 'create'
-      ? `💾 从 ${esc(file)} 创建容器...`
-      : `💾 从 ${esc(file)} 恢复中...`;
+      ? `从 ${esc(file)} 创建容器…`
+      : `从 ${esc(file)} 恢复中…`;
   }
   modal.dataset.name = newname;
   modal.dataset.file = file;
@@ -1872,9 +1916,6 @@ async function refreshTemplateSelect() {
         const available = t.available !== false;
         return `<option value="${esc(t.name)}" ${!available ? 'disabled style="color:#999"' : ''}>${esc(t.os)} ${esc(t.release || '')}${note}</option>`;
       }).join('');
-    // 默认选择 sshd（fnOS 上最可靠的模板）
-    const sshdOpt = [...sel.options].find(o => o.value === 'sshd');
-    if (sshdOpt) sshdOpt.selected = true;
     document.getElementById('ct-release').innerHTML = '<option value="">— 先选发行版 —</option>';
   } catch(e) {}
 }
@@ -2022,7 +2063,7 @@ async function loadTemplates() {
       <div class="template-card">
         <div class="template-name">${esc(distro)}</div>
         <div class="template-info">点击选择版本</div>
-        <button class="btn btn-sm btn-primary" onclick="openVersionsModal('${jsEscape(distro)}')">📋 版本</button>
+        <button class="btn btn-sm btn-primary" onclick="openVersionsModal('${jsEscape(distro)}')">版本</button>
       </div>`).join('');
   } catch(e) {
     grid.innerHTML = `<div class="empty-state"><p>加载失败: ${esc(e.message)}</p></div>`;
@@ -2072,8 +2113,8 @@ async function openVersionsModal(distro) {
         </div>
         <div class="version-actions">
           ${cached
-            ? `<button class="btn btn-sm btn-success" onclick="createFromVersion('${jsEscape(distro)}','${jsEscape(v.release)}','${jsEscape(v.arch)}','${jsEscape(variant)}')">▶ 创建容器</button>`
-            : `<button class="btn btn-sm btn-primary" onclick="downloadVersion('${jsEscape(distro)}','${jsEscape(v.release)}','${jsEscape(v.arch)}','${jsEscape(variant)}')">⬇ 下载</button>`
+            ? `<button class="btn btn-sm btn-success" onclick="createFromVersion('${jsEscape(distro)}','${jsEscape(v.release)}','${jsEscape(v.arch)}','${jsEscape(variant)}')">创建容器</button>`
+            : `<button class="btn btn-sm btn-primary" onclick="downloadVersion('${jsEscape(distro)}','${jsEscape(v.release)}','${jsEscape(v.arch)}','${jsEscape(variant)}')">下载</button>`
           }
         </div>
       </div>`;
@@ -2325,8 +2366,8 @@ function renderProxmoxGrid(tpls) {
       <div class="template-info" style="font-size:12px;color:#888">${esc(t.description)}</div>
       <div class="template-actions">
         ${t.cached
-          ? `<button class="btn btn-sm btn-primary" onclick="createFromProxmox('${jsEscape(t.tar_file)}')">📦 创建容器</button>`
-          : `<button class="btn btn-sm btn-primary" onclick="downloadProxmoxTemplate('${jsEscape(t.tar_url)}','${jsEscape(t.tar_file)}')">⬇ 下载</button>`}
+          ? `<button class="btn btn-sm btn-primary" onclick="createFromProxmox('${jsEscape(t.tar_file)}')">创建容器</button>`
+          : `<button class="btn btn-sm btn-primary" onclick="downloadProxmoxTemplate('${jsEscape(t.tar_url)}','${jsEscape(t.tar_file)}')">下载</button>`}
       </div>
     </div>`;
   }).join('');
@@ -2386,7 +2427,7 @@ function renderCachedGrid(items) {
       <div class="template-info">${esc(i.arch || '')} | ${fmtBytes(i.size)}</div>
       <div class="template-info" style="font-size:12px;color:var(--text-dim)">${esc(i.file)}</div>
       <div class="template-actions">
-        <button class="btn btn-sm btn-primary" onclick="createFromProxmox('${jsEscape(i.file)}')">📦 创建容器</button>
+        <button class="btn btn-sm btn-primary" onclick="createFromProxmox('${jsEscape(i.file)}')">创建容器</button>
       </div>
     </div>`;
   }).join('');

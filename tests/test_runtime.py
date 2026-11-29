@@ -214,6 +214,64 @@ class SettingsMirrorTests(unittest.TestCase):
         self.assertFalse(self.settings.exists())
 
 
+class RegisterExistingContainersTests(unittest.TestCase):
+    @unittest.skipIf(os.name == "nt", "需要 POSIX 符号链接")
+    def test_only_missing_valid_containers_with_config_are_linked(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "lxc"
+            default = Path(folder) / "var-lib-lxc"
+            for name in ("homelab", "cesh", "bak", "taken"):
+                (root / name).mkdir(parents=True)
+            (root / "homelab" / "config").write_text("x")
+            (root / "cesh" / "config").write_text("x")
+            (root / "taken" / "config").write_text("x")
+            default.mkdir()
+            (default / "taken").mkdir()          # 已存在的同名目录不能被动
+            with patch.object(fnlxc, "LXC_PATH", str(root)), \
+                    patch.object(fnlxc.os, "geteuid", return_value=0, create=True):
+                added = fnlxc.register_existing_containers(str(default))
+                again = fnlxc.register_existing_containers(str(default))
+            self.assertEqual(added, ["cesh", "homelab"])
+            self.assertEqual(again, [])
+            self.assertEqual(os.readlink(default / "homelab"), str(root / "homelab"))
+            self.assertFalse((default / "bak").exists())
+            self.assertFalse((default / "taken").is_symlink())
+
+
+class UnregisterContainersTests(unittest.TestCase):
+    @unittest.skipIf(os.name == "nt", "需要 POSIX 符号链接")
+    def test_only_links_into_managed_root_are_removed(self):
+        with tempfile.TemporaryDirectory() as folder:
+            managed = Path(folder) / "lxc"
+            other = Path(folder) / "other"
+            default = Path(folder) / "var-lib-lxc"
+            for d in (managed / "homelab", other / "foreign", default / "realdir"):
+                d.mkdir(parents=True)
+            (default / "homelab").symlink_to(managed / "homelab")
+            (default / "foreign").symlink_to(other / "foreign")
+            (default / "root").symlink_to(managed)
+            removed = host.unregister_containers(managed, default)
+            self.assertEqual(removed, ["homelab"])
+            self.assertTrue((default / "foreign").is_symlink())
+            self.assertTrue((default / "root").is_symlink())
+            self.assertTrue((default / "realdir").is_dir())
+            self.assertTrue((managed / "homelab").is_dir())   # 容器数据不动
+
+    def test_uninstall_keep_running_touches_nothing(self):
+        with patch.object(host, "unregister_containers") as unreg, patch.object(host, "_uninstall") as inner:
+            host.uninstall("keep_running", Path("unused"), {"lxc_path": Path("/x")})
+            host.uninstall("stop_managed", Path("unused"), {"lxc_path": Path("/x")})
+        unreg.assert_not_called()
+        self.assertEqual(inner.call_count, 1)
+
+    def test_failed_cleanup_keeps_registrations(self):
+        with patch.object(host, "unregister_containers") as unreg, \
+                patch.object(host, "_uninstall", side_effect=RuntimeError("blocked")):
+            with self.assertRaises(RuntimeError):
+                host.uninstall("remove_environment", Path("unused"), {"lxc_path": Path("/x")})
+        unreg.assert_not_called()
+
+
 class UninstallTests(unittest.TestCase):
     def test_install_records_only_new_packages_from_the_install_plan(self):
         before = {"lxcfs": ("installed", "old"), "existing-conf": ("config-files", "1")}
@@ -227,6 +285,52 @@ class UninstallTests(unittest.TestCase):
             host.install_packages(path)
         write.assert_called_once_with(path, {"lxc": {"package_version": "1", "manual": True},
                                             "liblxc1:amd64": {"package_version": "1", "manual": False}})
+
+    def test_install_requests_only_runtime_packages_without_recommends(self):
+        self.assertNotIn("lxc-templates", host.REQUESTED)
+        plan = "Inst lxc (1 bookworm)\nInst liblxc1 (1 bookworm)\n"
+        with patch.object(host, "package_db", side_effect=[{}, {"lxc": ("installed", "1")}]), \
+                patch.object(host, "run", side_effect=["", plan, ""]) as command, \
+                patch.object(host, "manual_packages", return_value=set()), patch.object(host, "write_ledger"):
+            host.install_packages(Path("unused"))
+        simulate, install = command.call_args_list[1].args, command.call_args_list[2].args
+        self.assertEqual(simulate[:2], ("apt-get", "-s"))
+        for args in (simulate, install):
+            self.assertIn("--no-install-recommends", args)
+            self.assertIn("--no-upgrade", args)
+            self.assertNotIn("lxc-templates", args)
+
+    def test_install_refuses_removals_and_names_the_packages(self):
+        plan = "Inst lxc (1 bookworm)\nRemv busybox [1:1.35.0-4+b5]\n"
+        with patch.object(host, "package_db", return_value={}), \
+                patch.object(host, "run", side_effect=["", plan]) as command:
+            with self.assertRaisesRegex(RuntimeError, "busybox"):
+                host.install_packages(Path("unused"))
+        self.assertEqual(command.call_count, 2)  # update + 模拟；没有真正执行安装
+
+    @unittest.skipIf(os.name == "nt", "需要 POSIX 硬链接语义")
+    def test_ledger_lives_outside_app_dir_and_migrates_legacy(self):
+        import json
+        owned = {"lxc": {"package_version": "1", "manual": True}}
+        with tempfile.TemporaryDirectory() as folder:
+            conf = Path(folder) / "appconf"
+            conf.mkdir()
+            new = Path(folder) / "varlib" / "host-packages.json"
+            (conf / host.LEDGER_NAME).write_text("legacy")
+            with patch.object(host, "LEDGER_PATH", new), \
+                    patch.object(host, "read_ledger", return_value=owned):
+                self.assertEqual(host.ledger_location(conf), new)
+            self.assertEqual(json.loads(new.read_text())["packages"], owned)
+            self.assertEqual(stat.S_IMODE(new.parent.stat().st_mode), 0o700)
+            # 升级后旧位置只剩空账本、安装钩子再写空记录：已有的新账本都不能被覆盖
+            with patch.object(host, "LEDGER_PATH", new), \
+                    patch.object(host, "read_ledger", return_value={}):
+                host.ledger_location(conf)
+                host.write_ledger(new, {})
+            self.assertEqual(json.loads(new.read_text())["packages"], owned)
+    def test_plan_upgrades_only_reports_existing_packages(self):
+        plan = "Inst dpkg [1.21.22] (1.21.23 Debian:12.15 [amd64])\nInst lxc (1 bookworm)\n"
+        self.assertEqual(host.plan_upgrades(plan), {"dpkg"})
 
     def test_purge_cannot_include_an_unowned_dependency(self):
         with patch.object(host, "read_ledger", return_value={"lxc": {"package_version": "1", "manual": True}}), \

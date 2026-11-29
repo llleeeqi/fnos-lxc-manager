@@ -14,7 +14,11 @@ import sys
 import tempfile
 
 
-REQUESTED = ("lxc", "lxc-templates", "lxcfs", "python3-aiohttp")
+# 只装运行必需的包。lxc-templates 只含旧式发行版脚本（本应用用 liblxc-common 自带的
+# lxc-download / lxc-local），且它推荐的 busybox-static 会让 APT 移除系统的 busybox。
+REQUESTED = ("lxc", "lxcfs", "python3-aiohttp")
+# 不装推荐包：避免拉入 debootstrap/mmdebstrap/binutils 等用不到的工具，也避免连带升级系统包。
+APT_INSTALL_OPTIONS = ("--no-install-recommends", "--no-upgrade")
 PACKAGE = re.compile(r"[a-z0-9][a-z0-9+.-]*(?::[a-z0-9-]+)?\Z")
 CONTAINER = re.compile(r"[A-Za-z0-9][-A-Za-z0-9_.]*\Z")
 SYSTEM_TEMPLATE = Path("/usr/share/lxc/templates/lxc-download")
@@ -25,6 +29,7 @@ APP_PATH = Path("/var/apps/lxcmanager")
 # fnOS 的手动 fpk 升级实际执行“卸载 + 安装”，会重建 @appconf/@appdata/@apphome，
 # 所以后端把设置镜像到应用目录之外；只在配置缺失时用它恢复，绝不覆盖已有配置。
 SETTINGS_MIRROR = Path("/var/lib/lxcmanager/fnlxc.cfg")
+LEDGER_PATH = SETTINGS_MIRROR.parent / LEDGER_NAME
 # 必须与 fnlxc.DEFAULT_SETTINGS 的键一致（tests/test_runtime.py 校验）
 SETTINGS_KEYS = frozenset((
     "default_path", "zfs_pool", "default_interface", "backup_path", "backup_keep",
@@ -56,6 +61,14 @@ def plan_actions(plan, verbs):
             if len(fields) >= 2 and fields[0] in verbs and PACKAGE.fullmatch(fields[1])}
 
 
+def plan_upgrades(plan):
+    """`Inst name [旧版本] (新版本 …)` 表示升级已安装的包；新装的包没有方括号。"""
+    rows = (line.split() for line in plan.splitlines())
+    return {fields[1] for fields in rows
+            if len(fields) >= 3 and fields[0] == "Inst" and fields[2].startswith("[")
+            and PACKAGE.fullmatch(fields[1])}
+
+
 def manual_packages():
     return set(run("apt-mark", "showmanual").split())
 
@@ -78,8 +91,24 @@ def package_names(names, resources):
     return canonical
 
 
+def ledger_location(conf):
+    """包归属账本放在应用目录之外（与设置镜像同目录），否则手动 fpk 升级（卸载 + 安装）重建
+    @appconf 时会丢掉“哪些包是本应用装的”，卸载时就无法清理。旧版本写在 @appconf 的账本迁移过来。"""
+    legacy = conf / LEDGER_NAME
+    if not os.path.lexists(LEDGER_PATH) and legacy.is_file():
+        try:
+            write_ledger(LEDGER_PATH, read_ledger(legacy))
+        except (OSError, RuntimeError, ValueError):
+            pass
+    return LEDGER_PATH
+
+
 def write_ledger(path, owned):
-    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.parent == LEDGER_PATH.parent:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(path.parent, 0o700)
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, encoding="utf-8", delete=False) as f:
         json.dump({"version": 1, "packages": owned}, f)
         temp = Path(f.name)
@@ -102,10 +131,14 @@ def install_packages(ledger):
         run("apt-get", "-qq", "update", timeout=90)
     except (RuntimeError, subprocess.TimeoutExpired) as exc:
         print(f"无法刷新 APT 索引，将尝试使用现有索引：{exc}", file=sys.stderr)
-    options = ("--no-upgrade", "install", *missing)
+    options = (*APT_INSTALL_OPTIONS, "install", *missing)
     plan = run("apt-get", "-s", *options, timeout=45)
-    if plan_actions(plan, {"Remv", "Purg"}):
-        raise RuntimeError("安装 LXC 会移除现有系统包，已取消。")
+    removals = plan_actions(plan, {"Remv", "Purg"})
+    if removals:
+        raise RuntimeError("安装 LXC 会移除现有系统包（" + "、".join(sorted(removals)) + "），已取消，系统未做任何改动。")
+    upgrades = plan_upgrades(plan)
+    if upgrades:
+        print("安装 LXC 依赖需要升级以下已有系统包：" + "、".join(sorted(upgrades)), file=sys.stderr)
     planned = plan_actions(plan, {"Inst"})
     run("apt-get", "-y", *options, timeout=180)
     after = package_db()
@@ -243,6 +276,27 @@ def active_lxc_process():
     return False
 
 
+def unregister_containers(managed_root, default_root=Path("/var/lib/lxc")):
+    """删除后端在 /var/lib/lxc 下为本应用容器建的符号链接（只删指向 managed_root 内的链接）。
+
+    容器数据本身不动；其他链接、普通文件/目录一律保留。返回删除的名称列表。"""
+    removed = []
+    if not default_root.is_dir() or default_root.is_symlink():
+        return removed
+    managed_root = managed_root.resolve()
+    for entry in sorted(default_root.iterdir()):
+        if not entry.is_symlink():
+            continue
+        target = Path(os.readlink(entry))
+        if not target.is_absolute():
+            target = default_root / target
+        target = Path(posixpath.normpath(str(target)))
+        if target != managed_root and target.is_relative_to(managed_root):
+            entry.unlink()
+            removed.append(entry.name)
+    return removed
+
+
 def uninstall(mode, conf, storage):
     if mode == "keep_running":
         return
@@ -250,7 +304,16 @@ def uninstall(mode, conf, storage):
         raise RuntimeError("无法识别卸载选项。")
     managed_root = storage["lxc_path"].resolve()
     remove = mode == "remove_environment"
-    packages = removable_packages(conf / LEDGER_NAME, storage.values()) if remove else []
+    _uninstall(remove, managed_root, conf, storage)
+    if remove:
+        # 放在最后：前面任何一步失败（会中止卸载）都不会先拆掉容器登记
+        removed = unregister_containers(managed_root)
+        if removed:
+            print("已移除 /var/lib/lxc 下本应用登记的容器链接：" + "、".join(removed))
+
+
+def _uninstall(remove, managed_root, conf, storage):
+    packages = removable_packages(ledger_location(conf), storage.values()) if remove else []
     if not shutil.which("lxc-ls"):
         if packages:
             raise RuntimeError("无法检查容器状态；请选择仅卸载管理器。")
@@ -264,7 +327,7 @@ def uninstall(mode, conf, storage):
         if any(row[2] for row in container_inventory(managed_root).values()) or active_lxc_process():
             raise RuntimeError("宿主仍有 LXC 进程在运行；请选择仅卸载管理器。")
         # Recheck just before the destructive step, after any graceful shutdown.
-        packages = removable_packages(conf / LEDGER_NAME, storage.values())
+        packages = removable_packages(ledger_location(conf), storage.values())
         if packages:
             # Unlike apt-get, dpkg cannot expand this exact list to remove
             # additional packages if dependencies change after the simulation.
@@ -420,7 +483,7 @@ if __name__ == "__main__":
     try:
         conf, storage = settings_paths()
         if sys.argv[1] == "install":
-            install_packages(conf / LEDGER_NAME)
+            install_packages(ledger_location(conf))
             private_mirror_template(Path(os.environ["TRIM_APPDEST"]))
         elif sys.argv[1] == "template":
             private_mirror_template(Path(os.environ["TRIM_APPDEST"]))
