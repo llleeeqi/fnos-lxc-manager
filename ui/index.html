@@ -18,7 +18,7 @@
   }
 })();
 </script>
-<link rel="stylesheet" href="/app/lxcmanager/style.css?v=147">
+<link rel="stylesheet" href="/app/lxcmanager/style.css?v=148">
 <link rel="icon" href="/app/lxcmanager/assets/ICON-64.PNG" type="image/png">
 </head>
 <body>
@@ -372,7 +372,7 @@
               <select id="stg-zfs-pool">
                 <option value="">— 加载中…—</option>
               </select>
-              <div class="help-text">选择后可预览目录。保存设置不会迁移原有容器或备份。</div>
+              <div class="help-text">选择后可预览目录。保存设置不会迁移原有容器；修改备份路径时会询问是否迁移旧备份。</div>
             </div>
             <div class="form-group">
               <label for="stg-path">LXC 容器路径</label>
@@ -380,13 +380,14 @@
               <div class="help-text" id="stg-path-hint">基于存储池自动生成，不可修改</div>
             </div>
             <div class="form-group">
-              <label for="stg-backup-path">备份路径</label>
-              <input type="text" id="stg-backup-path" placeholder="/vol1/1000/lxc/bak">
-            </div>
-            <div class="form-group">
               <label for="stg-cache">本地模板路径</label>
               <input type="text" id="stg-cache" placeholder="/vol1/1000/lxc/template">
               <div class="help-text">Proxmox 模板下载后存放的目录</div>
+            </div>
+            <div class="form-group span-2">
+              <label for="stg-backup-path">备份路径</label>
+              <input type="text" id="stg-backup-path" placeholder="/vol1/1000/lxc/bak" aria-describedby="stg-backup-hint">
+              <div class="help-text" id="stg-backup-hint">填写文件夹原始路径</div>
             </div>
           </div>
         </div>
@@ -433,6 +434,7 @@
     </div>
     <div class="panel-dialog-actions">
       <button type="button" id="confirm-cancel" class="btn btn-secondary" onclick="closeConfirm()">取消</button>
+      <button type="button" id="confirm-extra" class="btn btn-secondary" onclick="confirmExtraAction()" hidden></button>
       <button type="button" id="confirm-btn" class="btn btn-danger" onclick="confirmAction()">确定</button>
     </div>
   </div>
@@ -473,12 +475,13 @@
             <input type="text" id="wiz-path" placeholder="/vol1/1000/lxc" readonly>
           </div>
           <div class="form-group">
-            <label for="wiz-backup-path">备份路径</label>
-            <input type="text" id="wiz-backup-path" placeholder="/vol1/1000/lxc/bak" required>
-          </div>
-          <div class="form-group span-2">
             <label for="wiz-cache">本地模板路径</label>
             <input type="text" id="wiz-cache" placeholder="/vol1/1000/lxc/template" required>
+          </div>
+          <div class="form-group span-2">
+            <label for="wiz-backup-path">备份路径</label>
+            <input type="text" id="wiz-backup-path" placeholder="/vol1/1000/lxc/bak" required aria-describedby="wiz-backup-hint">
+            <div class="help-text" id="wiz-backup-hint">填写文件夹原始路径</div>
           </div>
           <div class="form-group span-2">
             <label for="wiz-lxc-mirror">LXC 镜像源</label>
@@ -517,6 +520,6 @@
   </div>
 </div>
 
-<script src="/app/lxcmanager/app.js?v=147"></script>
+<script src="/app/lxcmanager/app.js?v=148"></script>
 </body>
 </html>

@@ -10,6 +10,7 @@ let autoRefresh = null;
 let filterState = ''; // '' | 'running' | 'stopped' | 'frozen'
 let appVersion = '';  // 来自 /api/version（后端读 app/.version）
 let lxcUpgradeTimer = null, lxcVersionInfo = null;
+let loadedSettings = null;  // 设置页最近一次加载的设置（用于判断备份路径是否变化）
 
 // ═══════════ API ═══════════
 async function api(method, path, body, signal) {
@@ -72,23 +73,35 @@ function toast(msg, type = 'info') {
 }
 
 // ═══════════ Confirm / Prompt ═══════════
-function confirm(msg, cb, { title = '确认操作', action = '确定', danger = true } = {}) {
+// extra: 可选的第三个按钮 { label, cb }（显示在“取消”与主按钮之间）
+let confirmExtraCallback = null;
+function confirm(msg, cb, { title = '确认操作', action = '确定', danger = true, extra = null } = {}) {
   confirmFocus = document.activeElement;
   document.getElementById('confirm-title').textContent = title;
   document.getElementById('confirm-message').textContent = msg;
   document.getElementById('confirm-btn').textContent = action;
   document.getElementById('confirm-btn').className = danger ? 'btn btn-danger' : 'btn btn-primary';
+  const extraBtn = document.getElementById('confirm-extra');
+  if (extraBtn) {
+    extraBtn.hidden = !extra;
+    extraBtn.textContent = extra ? extra.label : '';
+  }
   confirmCallback = cb;
+  confirmExtraCallback = extra ? extra.cb : null;
   document.getElementById('confirm-modal').classList.add('active');
   document.getElementById('confirm-cancel').focus({ preventScroll: true });
 }
 function closeConfirm() {
   document.getElementById('confirm-modal').classList.remove('active');
   confirmCallback = null;
+  confirmExtraCallback = null;
+  const extraBtn = document.getElementById('confirm-extra');
+  if (extraBtn) extraBtn.hidden = true;
   confirmFocus?.focus({ preventScroll: true });
   confirmFocus = null;
 }
 function confirmAction() { const cb = confirmCallback; closeConfirm(); if (cb) cb(); }
+function confirmExtraAction() { const cb = confirmExtraCallback; closeConfirm(); if (cb) cb(); }
 
 function promptInput(title, msg, placeholder, cb) {
   document.getElementById('prompt-title').textContent = title;
@@ -2242,7 +2255,7 @@ async function loadSettings() {
   try {
     // 分别请求各接口，避免单个接口失败阻塞整个设置页加载
     let s = {}, ifacesData = [], zfsPoolsData = [];
-    try { const r = await sys('/settings'); s = r.data || {}; } catch(e) { console.warn('加载设置失败:', e); }
+    try { const r = await sys('/settings'); s = r.data || {}; loadedSettings = s; } catch(e) { console.warn('加载设置失败:', e); }
     try { const r = await sys('/interfaces'); ifacesData = r.data || []; } catch(e) { console.warn('加载网卡列表失败:', e); }
     try { const r = await sys('/zfs/pools'); zfsPoolsData = r.data || []; } catch(e) { console.warn('加载存储卷列表失败:', e); }
 
@@ -2273,7 +2286,6 @@ function configureStoragePicker(prefix, pools, saved = {}) {
   };
   const wizardSave = prefix === 'wiz' ? document.getElementById('wiz-save-btn') : null;
   const volumes = new Map(pools.map(p => [p.name, p]));
-  const drafts = new Map();
   const savedPath = saved.lxc_path || saved.default_path;
   const savedPool = saved.zfs_pool || pools.find(p => savedPath?.startsWith(p.mountpoint.replace(/\/+$/, '') + '/'))?.name || '';
   const options = pools.map(p => new Option(`${p.mountpoint} · ${p.name} · ${p.size}`, p.name));
@@ -2293,10 +2305,25 @@ function configureStoragePicker(prefix, pools, saved = {}) {
   fill({ ...pathsFor(selectedPool), ...configured });
 
   sel.onchange = () => {
-    drafts.set(selectedPool, Object.fromEntries(Object.entries(fields).map(([k, input]) => [k, input.value])));
+    // 旧默认值按当前 LXC 容器路径推导（与后端 <lxc_path>/bak 一致）；
+    // 备份/模板路径只有仍是旧默认值（或为空）时才换成新存储卷的默认值，用户改过的保留
+    const oldLxc = normPath(fields.lxc_path.value);
+    const oldDefaults = oldLxc ? { backup_path: oldLxc + '/bak', cache_dir: oldLxc + '/template' } : {};
+    const next = pathsFor(sel.value);
+    const values = { lxc_path: next.lxc_path || '' };
+    for (const key of ['backup_path', 'cache_dir']) {
+      const cur = normPath(fields[key].value);
+      values[key] = (!cur || cur === oldDefaults[key]) ? (next[key] || '') : fields[key].value;
+    }
     selectedPool = sel.value;
-    fill(drafts.get(selectedPool) || pathsFor(selectedPool));
+    fill(values);
   };
+}
+
+// 去掉首尾空白、重复斜杠与末尾斜杠，用于比较路径
+function normPath(p) {
+  const s = String(p || '').trim().replace(/\/{2,}/g, '/');
+  return s.length > 1 ? s.replace(/\/+$/, '') : s;
 }
 
 async function handleSaveSettings(e) {
@@ -2306,17 +2333,140 @@ async function handleSaveSettings(e) {
     cache_dir: document.getElementById('stg-cache').value,
     zfs_pool: document.getElementById('stg-zfs-pool').value,
     lxc_mirror: document.getElementById('stg-lxc-mirror').value,
-    backup_path: document.getElementById('stg-backup-path').value,
+    backup_path: document.getElementById('stg-backup-path').value.trim(),
     backup_keep: document.getElementById('stg-backup-keep').value,
     backup_compression: document.getElementById('stg-backup-compression').value,
     backup_threads: document.getElementById('stg-backup-threads').value,
     backup_use_snapshot: document.getElementById('stg-backup-snapshot').checked ? 'true' : 'false',
   };
+  const oldBackup = normPath(loadedSettings && loadedSettings.backup_path);
+  const save = async () => {
+    try {
+      const r = await sys('/settings', 'PUT', data);
+      toast('设置已保存', 'success');
+      loadSettings();
+      return r.data || {};
+    } catch(e) { toast('保存失败: ' + e.message, 'error'); return null; }
+  };
+  if (!oldBackup || oldBackup === normPath(data.backup_path)) { await save(); return; }
+
+  // 备份路径变了：旧路径下有备份时询问是否迁移
+  let summary = null;
+  try { summary = (await sys('/backups/summary?path=' + encodeURIComponent(oldBackup))).data; }
+  catch(e) { console.warn('统计旧备份失败:', e); }
+  if (!summary || !summary.count) { await save(); return; }
+  confirm(`旧备份路径 ${oldBackup} 下有 ${summary.count} 份备份（${fmtBytes(summary.size)}）。是否迁移到新路径 ${normPath(data.backup_path)}？`
+    + '选择“不迁移”则旧备份留在原处，界面将看不到它们。', async () => {
+    const saved = await save();
+    if (!saved) return;
+    startBackupMigration(oldBackup, saved.backup_path || data.backup_path);
+  }, {
+    title: '迁移旧备份', action: '迁移', danger: false,
+    extra: { label: '不迁移', cb: () => { save(); } },
+  });
+}
+
+// ═══════════ BACKUP MIGRATION ═══════════
+let backupMigrateTimer = null;
+async function startBackupMigration(from, to) {
   try {
-    await sys('/settings', 'PUT', data);
-    toast('设置已保存', 'success');
-    loadSettings();
-  } catch(e) { toast('保存失败: ' + e.message, 'error'); }
+    await sys('/backups/migrate', 'POST', { from, to });
+  } catch(e) {
+    // 409：已有迁移在跑，直接打开进度看；其他错误不打开
+    if (!/进行中/.test(e.message)) { toast('迁移启动失败: ' + e.message, 'error'); return; }
+    toast(e.message, 'warning');
+  }
+  openBackupMigrateModal();
+}
+
+function openBackupMigrateModal() {
+  let m = document.getElementById('backup-migrate-modal');
+  if (!m) {
+    m = document.createElement('div');
+    m.id = 'backup-migrate-modal';
+    m.className = 'modal';
+    m.innerHTML = `
+      <div class="modal-content" style="max-width:520px" role="dialog" aria-modal="true" aria-labelledby="bmig-title">
+        <div class="modal-header">
+          <h3 id="bmig-title">迁移备份…</h3>
+          <button type="button" class="modal-close" aria-label="关闭" onclick="closeBackupMigrateModal()">×</button>
+        </div>
+        <div class="modal-body">
+          <div class="backup-progress-info">
+            <div class="progress-label">
+              <span id="bmig-status">正在准备...</span>
+              <span id="bmig-pct">0%</span>
+            </div>
+            <div class="progress-bar-container">
+              <div id="bmig-bar" class="progress-bar" style="width:0%"></div>
+            </div>
+            <div class="progress-details">
+              <span id="bmig-count">0 / 0</span>
+              <span id="bmig-bytes">—</span>
+            </div>
+            <div class="progress-details secondary">
+              <span id="bmig-current"></span>
+            </div>
+            <div id="bmig-report" class="help-text" style="margin-top:10px;max-height:30vh;overflow:auto"></div>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-secondary" id="bmig-close" onclick="closeBackupMigrateModal()">后台运行</button>
+        </div>
+      </div>`;
+    document.body.appendChild(m);
+  }
+  document.getElementById('bmig-title').textContent = '迁移备份…';
+  document.getElementById('bmig-report').innerHTML = '';
+  document.getElementById('bmig-close').textContent = '后台运行';
+  m.classList.add('active');
+  if (backupMigrateTimer) clearTimeout(backupMigrateTimer);
+  pollBackupMigrate();
+}
+
+function closeBackupMigrateModal() {
+  if (backupMigrateTimer) { clearTimeout(backupMigrateTimer); backupMigrateTimer = null; }
+  const m = document.getElementById('backup-migrate-modal');
+  if (m) m.classList.remove('active');
+}
+
+async function pollBackupMigrate() {
+  backupMigrateTimer = null;
+  const m = document.getElementById('backup-migrate-modal');
+  if (!m || !m.classList.contains('active')) return;
+  let t = null;
+  try { t = (await sys('/backups/migrate/progress')).data || {}; }
+  catch(e) { document.getElementById('bmig-status').textContent = '读取进度失败: ' + e.message + '（稍后重试）'; }
+  if (t) {
+    const total = t.total || 0, done = t.done || 0;
+    const tb = t.total_bytes || 0, db = t.done_bytes || 0;
+    const pct = tb > 0 ? Math.min(100, Math.round(db / tb * 100)) : (total > 0 ? Math.round(done / total * 100) : 0);
+    document.getElementById('bmig-bar').style.width = pct + '%';
+    document.getElementById('bmig-pct').textContent = pct + '%';
+    document.getElementById('bmig-count').textContent = `${done} / ${total} 份`;
+    document.getElementById('bmig-bytes').textContent = `${fmtBytes(db)} / ${fmtBytes(tb)}`;
+    document.getElementById('bmig-current').textContent = t.current ? '当前：' + t.current : '';
+    document.getElementById('bmig-status').textContent = t.msg || t.status || '';
+    if (t.status === 'done' || t.status === 'error' || t.status === 'idle') {
+      document.getElementById('bmig-title').textContent = t.status === 'idle' ? '迁移备份' : '迁移结束';
+      document.getElementById('bmig-close').textContent = '关闭';
+      const skipped = t.skipped || [], failed = t.failed || [];
+      const lines = [];
+      if (t.status !== 'idle' && (t.total !== undefined)) {
+        lines.push(`<div>成功 ${esc(String(t.moved || 0))}、跳过 ${esc(String(skipped.length))}、失败 ${esc(String(failed.length))}</div>`);
+      }
+      for (const f of failed) lines.push(`<div>✗ ${esc(f.file || '')}：${esc(f.reason || '')}（源文件已保留）</div>`);
+      for (const f of skipped) lines.push(`<div>– ${esc(f.file || '')}：${esc(f.reason || '')}（旧文件仍在 ${esc(t.from || '旧路径')}）</div>`);
+      document.getElementById('bmig-report').innerHTML = lines.join('');
+      if (t.status === 'done') toast(t.msg || '备份迁移完成', 'success');
+      else if (t.status === 'error') toast(t.msg || '备份迁移有失败项', 'error');
+      if (t.status !== 'idle') {
+        if (document.getElementById('backup-select')) loadBackupList().catch(() => {});
+      }
+      return;
+    }
+  }
+  backupMigrateTimer = setTimeout(pollBackupMigrate, 1000);
 }
 
 function factoryReset() {
@@ -2364,7 +2514,7 @@ async function handleSaveWizardSettings(e) {
     cache_dir: document.getElementById('wiz-cache').value,
     zfs_pool: document.getElementById('wiz-zfs-pool').value,
     lxc_mirror: document.getElementById('wiz-lxc-mirror').value,
-    backup_path: document.getElementById('wiz-backup-path').value,
+    backup_path: document.getElementById('wiz-backup-path').value.trim(),
     backup_keep: '7',
     backup_compression: '6',
     backup_threads: '4',
@@ -2709,6 +2859,7 @@ document.addEventListener('keydown', e => {
   else if (document.getElementById('prompt-modal').classList.contains('active')) closePrompt();
   else if (document.getElementById('confirm-modal').classList.contains('active')) closeConfirm();
   else if (document.getElementById('lxc-upgrade-modal')?.classList.contains('active')) closeLxcUpgradeModal();
+  else if (document.getElementById('backup-migrate-modal')?.classList.contains('active')) closeBackupMigrateModal();
   else if (document.getElementById('terminal-modal').classList.contains('active')) closeTerminal();
   else closeModal();
 });

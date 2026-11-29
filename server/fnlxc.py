@@ -7,6 +7,7 @@ FnLxc — LXC 容器管理后端（完整版 v2）
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 import datetime
+import errno
 import glob
 import json
 import logging
@@ -87,7 +88,7 @@ APP_ROOT = os.path.normpath(os.environ.get("TRIM_APPDEST", os.path.join(os.path.
 UI_DIR = os.path.join(APP_ROOT, "ui")
 
 # 版本号：build.sh 把 manifest 的 version 写进 app/.version，优先读它；常量只是兜底
-APP_VERSION_FALLBACK = "2.7.2"
+APP_VERSION_FALLBACK = "2.7.3"
 
 
 def _read_app_version():
@@ -1319,7 +1320,9 @@ def ensure_storage(pool=None, lxc_path=None, backup_path=None, cache_dir=None):
     dirs = []
     if lxc_path:
         dirs.append(lxc_path)
-    if backup_path:
+    # 只有默认备份目录 <lxc_path>/bak 由应用创建并授权；用户自定义的备份目录必须已存在
+    # （handle_put_settings 已校验），不创建、也不改它的属主/ACL
+    if backup_path and is_default_backup_path(backup_path, lxc_path):
         dirs.append(backup_path)
     if cache_dir:
         dirs.append(cache_dir)
@@ -2512,6 +2515,302 @@ def rotate_backups(name):
         except Exception as e:
             logger.warning("Failed to remove old backup %s: %s", fpath, e)
     return removed
+
+
+# ── 备份路径校验 / 统计 / 迁移 ─────────────────────
+
+def default_backup_path(lxc_path):
+    """由 lxc_path 推导的默认备份目录 <lxc_path>/bak（首次安装向导用的就是它）"""
+    if not lxc_path:
+        return ""
+    return os.path.join(os.path.normpath(lxc_path), "bak")
+
+
+def is_default_backup_path(backup_path, lxc_path):
+    if not backup_path or not lxc_path:
+        return False
+    return os.path.normpath(backup_path) == default_backup_path(lxc_path)
+
+
+def check_existing_backup_dir(path):
+    """用户自定义的备份目录必须已存在、是文件夹、可写；不帮用户创建。返回错误文本，合格返回 None"""
+    real = os.path.realpath(path)
+    if not os.path.exists(real):
+        return (f"备份路径不存在：{path}。请先在 fnOS 文件管理中创建该文件夹，"
+                f"再填写它的完整路径（存储空间 N 对应 /volN，个人文件夹在 /volN/1000 下）")
+    if not os.path.isdir(real):
+        return f"备份路径不是文件夹：{path}"
+    if not os.access(real, os.W_OK | os.X_OK):
+        return f"备份路径不可写：{path}。请在文件管理中检查该文件夹的权限"
+    return None
+
+
+def validate_backup_path_setting(backup_path, lxc_path):
+    """保存设置时校验 backup_path：默认 <lxc_path>/bak 由应用自动创建，其余必须是已存在的可写目录"""
+    if is_default_backup_path(backup_path, lxc_path):
+        return None
+    return check_existing_backup_dir(backup_path)
+
+
+def iter_backup_files(base):
+    """只列出 <base>/<合法容器名>/<合法备份文件名> 的普通文件：(容器名, 文件名, 完整路径, 大小)。
+    文件名里的容器名必须与所在目录一致（与恢复/删除接口的校验相同）；符号链接一律跳过。"""
+    try:
+        containers = sorted(os.listdir(base))
+    except OSError:
+        return
+    for c in containers:
+        if not validate_container_name(c):
+            continue
+        cdir = os.path.join(base, c)
+        if os.path.islink(cdir) or not os.path.isdir(cdir):
+            continue
+        try:
+            names = sorted(os.listdir(cdir))
+        except OSError:
+            continue
+        for fn in names:
+            parsed = parse_backup_filename(fn)
+            if not parsed or parsed.get("container") != c:
+                continue
+            fp = os.path.join(cdir, fn)
+            try:
+                st = os.lstat(fp)
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            yield c, fn, fp, st.st_size
+
+
+def backup_summary(path):
+    """统计目录下符合备份格式的文件数与总大小"""
+    exists = os.path.isdir(path)
+    count = size = 0
+    containers = set()
+    if exists:
+        for c, _fn, _fp, sz in iter_backup_files(path):
+            count += 1
+            size += sz
+            containers.add(c)
+    return {"path": path, "exists": exists, "count": count, "size": size, "containers": len(containers)}
+
+
+def _paths_nested(a, b):
+    a = os.path.realpath(a).rstrip(os.sep) + os.sep
+    b = os.path.realpath(b).rstrip(os.sep) + os.sep
+    return a.startswith(b) or b.startswith(a)
+
+
+_MIGRATE_CHUNK = 4 << 20
+
+
+def _copy_backup_file(src, dst, on_bytes=None):
+    """跨文件系统复制：写同目录 <dst>.tmp → fsync → 比对大小 → os.replace 成正式文件名。失败时清掉临时文件。"""
+    tmp = dst + ".tmp"
+    st = os.stat(src)
+    try:
+        with open(src, "rb") as fi, open(tmp, "wb") as fo:
+            while True:
+                buf = fi.read(_MIGRATE_CHUNK)
+                if not buf:
+                    break
+                fo.write(buf)
+                if on_bytes:
+                    on_bytes(len(buf))
+            fo.flush()
+            os.fsync(fo.fileno())
+        got, want = os.path.getsize(tmp), os.path.getsize(src)
+        if got != want:
+            raise OSError(f"复制后大小不一致（源 {want} 字节，目标 {got} 字节）")
+        # 保留修改时间：备份列表按 mtime 显示创建时间
+        os.utime(tmp, (st.st_atime, st.st_mtime))
+        if os.path.lexists(dst):
+            raise FileExistsError("目标已存在同名文件")
+        os.replace(tmp, dst)
+    except BaseException:
+        try:
+            if os.path.lexists(tmp):
+                os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    if os.name == "posix":
+        try:
+            fd = os.open(os.path.dirname(dst) or ".", os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        except OSError:
+            pass
+
+
+def migrate_backups(src, dst, progress=None):
+    """把 src/<容器名>/<备份文件> 移到 dst/<容器名>/ 下。
+    同一文件系统 os.rename；跨文件系统复制+校验后删源。单个文件失败保留源文件并继续。
+    源容器子目录只在变空后 rmdir；从不删除 src 本身。progress(task_dict) 在进度变化时回调。"""
+    files = list(iter_backup_files(src))
+    task = {
+        "total": len(files), "done": 0, "moved": 0,
+        "total_bytes": sum(f[3] for f in files), "done_bytes": 0,
+        "current": "", "skipped": [], "failed": [],
+    }
+    last = [0.0]
+
+    def report(force=False):
+        if not progress:
+            return
+        now = time.time()
+        if force or now - last[0] >= 0.5:
+            last[0] = now
+            progress(task)
+
+    report(True)
+    for c, fn, sp, size in files:
+        rel = f"{c}/{fn}"
+        task["current"] = rel
+        base_bytes = task["done_bytes"]
+        report(True)
+        tdir = os.path.join(dst, c)
+        tp = os.path.join(tdir, fn)
+        try:
+            os.makedirs(tdir, exist_ok=True)
+            if os.path.lexists(tp):
+                task["skipped"].append({"file": rel, "reason": "目标已存在同名文件"})
+                logger.info("迁移备份跳过（目标已存在）: %s", tp)
+            else:
+                try:
+                    os.rename(sp, tp)
+                except OSError as e:
+                    if e.errno != errno.EXDEV:
+                        raise
+                    def _on_bytes(n):
+                        task["done_bytes"] += n
+                        report()
+                    _copy_backup_file(sp, tp, _on_bytes)
+                    try:
+                        os.unlink(sp)
+                    except OSError as ue:
+                        raise OSError(f"已复制到新路径，但删除旧文件失败: {ue}")
+                task["moved"] += 1
+                logger.info("迁移备份: %s → %s", sp, tp)
+        except Exception as e:
+            task["failed"].append({"file": rel, "reason": str(e)})
+            logger.warning("迁移备份失败 %s: %s", sp, e)
+        task["done"] += 1
+        task["done_bytes"] = base_bytes + size
+        report(True)
+
+    # 只删变空的源容器子目录；含其他文件的目录与 src 本身都不动
+    for c in sorted({f[0] for f in files}):
+        cdir = os.path.join(src, c)
+        try:
+            if os.path.isdir(cdir) and not os.path.islink(cdir) and not os.listdir(cdir):
+                os.rmdir(cdir)
+        except OSError as e:
+            logger.info("保留源备份目录 %s: %s", cdir, e)
+    task["current"] = ""
+    report(True)
+    return task
+
+
+_backup_migrate_lock = threading.Lock()
+_backup_migrate_running = False
+MIGRATE_TASK = ("migrate", "backups")
+BACKUP_MIGRATING_MSG = "正在迁移备份文件，请等待迁移完成后再创建、删除备份或从备份恢复"
+
+
+def backup_migration_running():
+    return _backup_migrate_running
+
+
+def _backup_migrate_runner(src, dst, started_at):
+    global _backup_migrate_running
+    base = {"status": "running", "from": src, "to": dst, "started_at": started_at, "msg": "正在迁移备份..."}
+    try:
+        def _progress(t):
+            _save_task(*MIGRATE_TASK, {**base, **t})
+        result = migrate_backups(src, dst, _progress)
+        n_ok, n_skip, n_fail = result["moved"], len(result["skipped"]), len(result["failed"])
+        msg = f"迁移完成：成功 {n_ok}，跳过 {n_skip}，失败 {n_fail}"
+        _save_task(*MIGRATE_TASK, {**base, **result, "status": "done" if not n_fail else "error",
+                                   "msg": msg, "finished_at": int(time.time())})
+        logger.info("备份迁移 %s → %s: %s", src, dst, msg)
+    except Exception as e:
+        logger.exception("备份迁移线程异常: %s", e)
+        _save_task(*MIGRATE_TASK, {**base, "status": "error", "msg": f"迁移异常: {e}",
+                                   "finished_at": int(time.time())})
+    finally:
+        with _backup_migrate_lock:
+            _backup_migrate_running = False
+
+
+def start_backup_migration(src, dst, current_backup_path=None, run_async=True):
+    """启动备份迁移。返回 (ok, http_status, msg)。"""
+    global _backup_migrate_running
+    for label, p in (("旧备份路径", src), ("新备份路径", dst)):
+        if not isinstance(p, str) or not os.path.isabs(p) or any(ch in p for ch in "\r\n\0"):
+            return False, 400, f"{label}必须是有效的绝对路径"
+    src, dst = os.path.normpath(src), os.path.normpath(dst)
+    if current_backup_path is not None and dst != os.path.normpath(current_backup_path):
+        return False, 400, "目标必须是当前设置的备份路径，请先保存设置"
+    if not os.path.isdir(src):
+        return False, 400, f"旧备份路径不存在或不是文件夹：{src}"
+    err = check_existing_backup_dir(dst)
+    if err:
+        return False, 400, err
+    if os.path.realpath(src) == os.path.realpath(dst):
+        return False, 400, "新旧备份路径相同，无需迁移"
+    if _paths_nested(src, dst):
+        return False, 400, "新旧备份路径不能互相包含"
+    with _backup_migrate_lock:
+        if _backup_migrate_running:
+            return False, 409, "已有备份迁移任务在进行中"
+        _backup_migrate_running = True
+    try:
+        with backup_tasks_lock:
+            busy_backup = [n for n, t in backup_tasks.items() if t.get("status") == "running"
+                           and not (t.get("proc") and t["proc"].poll() is not None)]
+        if busy_backup:
+            raise _MigrateBusy(f"容器 {', '.join(sorted(busy_backup))} 正在备份，请等待完成后再迁移")
+        busy_restore = [n for n, t in list_container_tasks().items() if t.get("status") == "running"]
+        if busy_restore:
+            raise _MigrateBusy(f"容器 {', '.join(sorted(busy_restore))} 正在从备份恢复，请等待完成后再迁移")
+        started_at = int(time.time())
+        # 先同步写一次 running，免得前端第一次轮询读到上一次的结果
+        _save_task(*MIGRATE_TASK, {"status": "running", "from": src, "to": dst, "started_at": started_at,
+                                   "msg": "正在准备迁移...", "total": 0, "done": 0, "moved": 0,
+                                   "total_bytes": 0, "done_bytes": 0, "current": "", "skipped": [], "failed": []})
+        if run_async:
+            threading.Thread(target=_backup_migrate_runner, args=(src, dst, started_at),
+                             daemon=True, name="backup-migrate").start()
+        else:
+            _backup_migrate_runner(src, dst, started_at)
+    except _MigrateBusy as e:
+        with _backup_migrate_lock:
+            _backup_migrate_running = False
+        return False, 409, str(e)
+    except Exception:
+        with _backup_migrate_lock:
+            _backup_migrate_running = False
+        raise
+    return True, 202, "备份迁移已开始"
+
+
+class _MigrateBusy(Exception):
+    pass
+
+
+def backup_migration_progress():
+    task = _load_task(*MIGRATE_TASK)
+    if not task:
+        return {"status": "idle", "msg": "没有迁移任务", "running": _backup_migrate_running}
+    if task.get("status") == "running" and not _backup_migrate_running:
+        task["status"] = "error"
+        task["msg"] = "后端在迁移过程中重启，迁移被中断：未迁移的文件仍留在旧路径（新路径下可能残留 .tmp 临时文件，可手动删除）"
+    task["running"] = _backup_migrate_running
+    return task
 
 
 # btrfs receive 的 stderr 中可以容忍的行：
@@ -4459,6 +4758,8 @@ if HAS_AIOHTTP:
             return web.json_response({"success": False, "error": "name 和 backup_name 为必填"}, status=400)
         if not validate_container_name(name):
             return web.json_response({"success": False, "error": "容器名称格式无效"}, status=400)
+        if backup_migration_running():
+            return web.json_response({"success": False, "error": BACKUP_MIGRATING_MSG}, status=409)
         settings = load_settings()
         parsed = parse_backup_filename(backup_name)
         if not parsed:
@@ -5081,6 +5382,8 @@ if HAS_AIOHTTP:
         if not validate_container_name(name):
             return web.json_response({"success": False, "error": "容器名称格式无效"}, status=400)
 
+        if backup_migration_running():
+            return web.json_response({"success": False, "error": BACKUP_MIGRATING_MSG}, status=409)
         # 检查是否已有备份任务在运行（且进程存活）
         with backup_tasks_lock:
             existing = backup_tasks.get(name)
@@ -5131,6 +5434,8 @@ if HAS_AIOHTTP:
         name = request.match_info["name"]
         if not validate_container_name(name):
             return web.json_response({"success": False, "error": "容器名称格式无效"}, status=400)
+        if backup_migration_running():
+            return web.json_response({"success": False, "error": BACKUP_MIGRATING_MSG}, status=409)
         backup_file = request.match_info["file"]
         # 校验备份文件名格式，防止路径遍历
         parsed = parse_backup_filename(backup_file)
@@ -5165,6 +5470,8 @@ if HAS_AIOHTTP:
         newname = str(body.get("newname") or name)
         if not validate_container_name(newname):
             return web.json_response({"success": False, "error": "新容器名称格式无效"}, status=400)
+        if backup_migration_running():
+            return web.json_response({"success": False, "error": BACKUP_MIGRATING_MSG}, status=409)
         settings = load_settings()
         parsed = parse_backup_filename(backup_file)
         if not parsed:
@@ -5286,6 +5593,33 @@ if HAS_AIOHTTP:
         result.sort(key=lambda x: x["created_at"], reverse=True)
         return web.json_response({"success": True, "data": result})
 
+    async def handle_backups_summary(request):
+        """GET /api/backups/summary?path=<目录> — 统计目录下合法备份文件的数量与总大小（默认当前备份路径）"""
+        path = request.query.get("path") or load_settings().get("backup_path", "")
+        if not isinstance(path, str) or not os.path.isabs(path) or any(c in path for c in "\r\n\0"):
+            return web.json_response({"success": False, "error": "path 必须是有效的绝对路径"}, status=400)
+        data = await async_call(backup_summary, os.path.normpath(path))
+        return web.json_response({"success": True, "data": data})
+
+    async def handle_backups_migrate(request):
+        """POST /api/backups/migrate {from, to} — 后台把旧备份路径下的备份移到新路径（to 必须是当前备份路径）"""
+        try:
+            body = await request.json()
+        except Exception as e:
+            return web.json_response({"success": False, "error": f"无效的数据: {e}"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"success": False, "error": "参数必须是 JSON 对象"}, status=400)
+        ok, status, msg = await async_call(start_backup_migration, body.get("from"), body.get("to"),
+                                           load_settings().get("backup_path", ""))
+        if not ok:
+            return web.json_response({"success": False, "error": msg}, status=status)
+        logger.info("开始迁移备份: %s → %s", body.get("from"), body.get("to"))
+        return web.json_response({"success": True, "message": msg}, status=202)
+
+    async def handle_backups_migrate_progress(request):
+        """GET /api/backups/migrate/progress — 读迁移任务文件"""
+        return web.json_response({"success": True, "data": await async_call(backup_migration_progress)})
+
     async def handle_get_settings(request):
         return web.json_response({"success": True, "data": load_settings()})
 
@@ -5344,6 +5678,15 @@ if HAS_AIOHTTP:
                 r"^/(?:vol[0-9]+|usr/local/apps)/@app(?:conf|data|home|temp|meta|center)/lxcmanager(?:/|$)", resolved
             ):
                 return web.json_response({"success": False, "error": f"{key} 请使用应用目录以外的存储路径"}, status=400)
+        # 自定义备份路径必须是已存在的可写文件夹（不自动创建）；默认 <lxc_path>/bak 仍自动创建
+        backup_err = await async_call(validate_backup_path_setting,
+                                      body.get("backup_path", s.get("backup_path")),
+                                      body.get("lxc_path", s.get("lxc_path")))
+        if backup_err:
+            return web.json_response({"success": False, "error": backup_err}, status=400)
+        if "backup_path" in body and backup_migration_running() and \
+                os.path.normpath(body["backup_path"]) != os.path.normpath(s.get("backup_path", "")):
+            return web.json_response({"success": False, "error": "正在迁移备份文件，迁移完成前不能修改备份路径"}, status=409)
         old_pool = s.get("zfs_pool", "")
         new_pool = body.get("zfs_pool", "")
 
@@ -5534,6 +5877,9 @@ if HAS_AIOHTTP:
             ("GET", "/api/version", handle_version),
             ("GET", "/api/health", handle_health),
             ("GET", "/api/backups", handle_list_all_backups),
+            ("GET", "/api/backups/summary", handle_backups_summary),
+            ("POST", "/api/backups/migrate", handle_backups_migrate),
+            ("GET", "/api/backups/migrate/progress", handle_backups_migrate_progress),
             ("GET", "/api/first-run", handle_first_run),
             ("GET", "/api/settings", handle_get_settings),
             ("PUT", "/api/settings", handle_put_settings),

@@ -714,5 +714,204 @@ class ContainerTaskListTests(unittest.TestCase):
         self.assertEqual((task["status"], task["started_at"]), ("error", 1600000000))
 
 
+def write_backup(base, container, filename=None, data=b"x" * 10):
+    filename = filename or f"01.02.03_2026-11-30_{container}.zfs.xz"
+    p = Path(base) / container / filename
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_bytes(data)
+    return p
+
+
+class BackupPathSettingTests(unittest.TestCase):
+    """自定义备份路径必须已存在且可写；默认 <lxc_path>/bak 仍自动创建；自定义路径不改属主/ACL"""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.lxc = self.root / "vol1" / "1000" / "lxc"
+
+    def test_default_path_is_accepted_without_existing(self):
+        self.assertIsNone(fnlxc.validate_backup_path_setting(str(self.lxc / "bak"), str(self.lxc)))
+        self.assertIsNone(fnlxc.validate_backup_path_setting(str(self.lxc / "bak") + os.sep, str(self.lxc) + os.sep))
+
+    def test_custom_path_missing_file_or_unwritable_is_rejected(self):
+        missing = self.root / "vol2" / "1000" / "nope"
+        err = fnlxc.validate_backup_path_setting(str(missing), str(self.lxc))
+        self.assertIn("备份路径不存在", err)
+        self.assertIn("文件管理", err)
+        self.assertFalse(missing.exists())          # 不帮用户创建
+        afile = self.root / "afile"
+        afile.write_text("x")
+        self.assertIn("不是文件夹", fnlxc.validate_backup_path_setting(str(afile), str(self.lxc)))
+        ok = self.root / "vol2" / "bak"
+        ok.mkdir(parents=True)
+        self.assertIsNone(fnlxc.validate_backup_path_setting(str(ok), str(self.lxc)))
+        with patch.object(fnlxc.os, "access", return_value=False):
+            self.assertIn("不可写", fnlxc.validate_backup_path_setting(str(ok), str(self.lxc)))
+
+    def _ensure(self, backup):
+        stubs = {"pwd": ModuleType("pwd"), "grp": ModuleType("grp")}
+        stubs["pwd"].getpwnam = lambda n: SimpleNamespace(pw_uid=1000)
+        stubs["grp"].getgrnam = lambda n: SimpleNamespace(gr_gid=100)
+        chowned = []
+        with patch.dict(sys.modules, stubs), patch.object(fnlxc, "fs_type_of", return_value=""), \
+                patch.object(fnlxc.subprocess, "run") as run, \
+                patch.object(fnlxc.os, "chown", side_effect=lambda p, u, g: chowned.append(os.path.normpath(p)), create=True):
+            fnlxc.ensure_storage(pool="vol1", lxc_path=str(self.lxc), backup_path=str(backup),
+                                 cache_dir=str(self.lxc / "template"))
+        acl = [os.path.normpath(c.args[0][-1]) for c in run.call_args_list if c.args and c.args[0][0] == "setfacl"]
+        return chowned, acl
+
+    def test_default_backup_dir_is_created_and_granted(self):
+        backup = self.lxc / "bak"
+        chowned, acl = self._ensure(backup)
+        self.assertTrue(backup.is_dir())
+        self.assertIn(os.path.normpath(backup), chowned)
+        self.assertIn(os.path.normpath(backup), acl)
+
+    def test_custom_backup_dir_is_not_chowned_or_acl(self):
+        custom = self.root / "vol2" / "1000" / "备份"
+        custom.mkdir(parents=True)
+        chowned, acl = self._ensure(custom)
+        self.assertNotIn(os.path.normpath(custom), chowned)
+        self.assertNotIn(os.path.normpath(custom), acl)
+        self.assertIn(os.path.normpath(self.lxc), chowned)   # 其他目录照旧
+        missing = self.root / "vol2" / "missing"
+        self._ensure(missing)
+        self.assertFalse(missing.exists())
+
+
+class BackupMigrationTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.src = self.root / "old"
+        self.dst = self.root / "new"
+        self.src.mkdir()
+        self.dst.mkdir()
+        for p in (patch.object(fnlxc, "_DATA_DIR", str(self.root / "tasks")), patch.object(fnlxc.logger, "disabled", True)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_summary_counts_only_valid_backups(self):
+        write_backup(self.src, "web", data=b"a" * 100)
+        write_backup(self.src, "web", "02.00.00_2026-11-30_web.zfs.xz", b"b" * 50)
+        write_backup(self.src, "db", data=b"c" * 7)
+        write_backup(self.src, "web", "notes.txt")                              # 非备份文件名
+        write_backup(self.src, "web", "01.02.03_2026-11-30_db.zfs.xz")          # 容器名与目录不符
+        write_backup(self.src, "web", "01.02.03_2026-11-30_web.zfs.xz.tmp")     # 临时文件
+        write_backup(self.src, "-bad", "01.02.03_2026-11-30_-bad.zfs.xz")       # 非法容器名
+        (self.src / "web" / "03.00.00_2026-11-30_web.zfs.xz").mkdir()           # 目录不算
+        (self.src / "01.02.03_2026-11-30_top.zfs.xz").write_bytes(b"z")         # 不在容器子目录
+        s = fnlxc.backup_summary(str(self.src))
+        self.assertEqual((s["exists"], s["count"], s["size"], s["containers"]), (True, 3, 157, 2))
+        self.assertEqual(fnlxc.backup_summary(str(self.root / "missing"))["count"], 0)
+
+    def test_same_fs_rename_and_rmdir_only_empty_dirs(self):
+        a = write_backup(self.src, "web", data=b"a" * 100)
+        write_backup(self.src, "db", data=b"d" * 5)
+        (self.src / "db" / "keep.txt").write_text("user file")
+        (self.src / "other").mkdir()
+        mtime = a.stat().st_mtime
+        with patch.object(fnlxc.os, "rename", wraps=os.rename) as rename:
+            r = fnlxc.migrate_backups(str(self.src), str(self.dst))
+        self.assertEqual(rename.call_count, 2)
+        self.assertEqual((r["moved"], r["skipped"], r["failed"], r["done"], r["done_bytes"]), (2, [], [], 2, 105))
+        self.assertEqual((self.dst / "web" / a.name).read_bytes(), b"a" * 100)
+        self.assertEqual((self.dst / "web" / a.name).stat().st_mtime, mtime)
+        self.assertFalse((self.src / "web").exists())          # 变空 → rmdir
+        self.assertTrue((self.src / "db" / "keep.txt").exists())  # 含其他文件 → 保留
+        self.assertTrue((self.src / "other").is_dir())         # 未涉及的目录不动
+        self.assertTrue(self.src.is_dir())                     # from 本身不删
+
+    def test_cross_fs_copies_then_replaces_and_deletes_source(self):
+        import errno
+        a = write_backup(self.src, "web", data=os.urandom(9 << 20))
+        data, mtime = a.read_bytes(), a.stat().st_mtime
+        def exdev(s, d):
+            raise OSError(errno.EXDEV, "Invalid cross-device link")
+        seen = []
+        with patch.object(fnlxc.os, "rename", side_effect=exdev), \
+                patch.object(fnlxc.os, "fsync", wraps=os.fsync) as fsync, \
+                patch.object(fnlxc.os, "replace", wraps=os.replace) as replace:
+            r = fnlxc.migrate_backups(str(self.src), str(self.dst), lambda t: seen.append(t["done_bytes"]))
+        target = self.dst / "web" / a.name
+        self.assertEqual(r["moved"], 1, r)
+        self.assertEqual(target.read_bytes(), data)
+        self.assertEqual(target.stat().st_mtime, mtime)
+        self.assertEqual(replace.call_args.args, (str(target) + ".tmp", str(target)))
+        self.assertTrue(fsync.called)
+        self.assertFalse(a.exists())
+        self.assertFalse(Path(str(target) + ".tmp").exists())
+        self.assertEqual(seen[-1], len(data))
+
+    def test_existing_target_is_skipped_and_source_kept(self):
+        a = write_backup(self.src, "web", data=b"new")
+        write_backup(self.dst, "web", a.name, b"old")
+        r = fnlxc.migrate_backups(str(self.src), str(self.dst))
+        self.assertEqual((r["moved"], len(r["skipped"]), r["failed"]), (0, 1, []))
+        self.assertEqual(r["skipped"][0]["file"], f"web/{a.name}")
+        self.assertTrue(a.exists())
+        self.assertEqual((self.dst / "web" / a.name).read_bytes(), b"old")
+        self.assertTrue((self.src / "web").is_dir())
+
+    def test_failed_copy_keeps_source_and_continues(self):
+        import errno
+        bad = write_backup(self.src, "web", data=b"bad")
+        good = write_backup(self.src, "db", data=b"good")
+        def exdev(s, d):
+            raise OSError(errno.EXDEV, "Invalid cross-device link")
+        real_copy = fnlxc._copy_backup_file
+        def copy(s, d, cb=None):
+            if s == str(bad):
+                Path(d + ".tmp").write_bytes(b"partial")
+                raise OSError("磁盘已满")
+            return real_copy(s, d, cb)
+        with patch.object(fnlxc.os, "rename", side_effect=exdev), patch.object(fnlxc, "_copy_backup_file", side_effect=copy):
+            r = fnlxc.migrate_backups(str(self.src), str(self.dst))
+        self.assertEqual(r["moved"], 1)
+        self.assertEqual([f["file"] for f in r["failed"]], [f"web/{bad.name}"])
+        self.assertIn("磁盘已满", r["failed"][0]["reason"])
+        self.assertTrue(bad.exists())
+        self.assertFalse((self.dst / "web" / bad.name).exists())
+        self.assertFalse(good.exists())
+        self.assertTrue((self.dst / "db" / good.name).exists())
+        self.assertTrue((self.src / "web").is_dir())
+
+    def test_size_mismatch_removes_tmp_and_keeps_source(self):
+        a = write_backup(self.src, "web", data=b"12345")
+        target = self.dst / "web"
+        target.mkdir()
+        real_getsize = os.path.getsize
+        with patch.object(fnlxc.os.path, "getsize", side_effect=lambda p: 1 if str(p).endswith(".tmp") else real_getsize(p)):
+            with self.assertRaisesRegex(OSError, "大小不一致"):
+                fnlxc._copy_backup_file(str(a), str(target / a.name))
+        self.assertEqual(list(target.iterdir()), [])
+        self.assertTrue(a.exists())
+
+    def test_start_migration_validates_and_reports(self):
+        write_backup(self.src, "web")
+        start = fnlxc.start_backup_migration
+        self.assertEqual(start(str(self.src), str(self.dst), str(self.root / "x"), run_async=False)[1], 400)
+        self.assertEqual(start(str(self.src), str(self.root / "missing"), run_async=False)[1], 400)
+        self.assertEqual(start(str(self.src), str(self.src / "web"), run_async=False)[1], 400)
+        with patch.object(fnlxc, "_backup_migrate_running", True):
+            self.assertEqual(start(str(self.src), str(self.dst), run_async=False)[1], 409)
+        with patch.dict(fnlxc.backup_tasks, {"web": {"status": "running"}}):
+            self.assertEqual(start(str(self.src), str(self.dst), run_async=False)[1], 409)
+        self.assertFalse(fnlxc.backup_migration_running())
+        ok, status, _ = start(str(self.src), str(self.dst), str(self.dst), run_async=False)
+        self.assertEqual((ok, status), (True, 202))
+        task = fnlxc.backup_migration_progress()
+        self.assertEqual((task["status"], task["moved"], task["total"], task["running"]), ("done", 1, 1, False))
+        self.assertFalse(fnlxc.backup_migration_running())
+
+    def test_interrupted_migration_reports_error(self):
+        fnlxc._save_task("migrate", "backups", {"status": "running", "total": 3})
+        self.assertEqual(fnlxc.backup_migration_progress()["status"], "error")
+
+
 if __name__ == "__main__":
     unittest.main()
