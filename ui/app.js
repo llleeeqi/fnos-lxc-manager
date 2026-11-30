@@ -18,10 +18,33 @@ async function api(method, path, body, signal) {
   if (method === 'GET') opts.cache = 'no-store';
   if (body) opts.body = JSON.stringify(body);
   const r = await fetch(path, opts);
-  const d = await r.json();
+  let d;
+  try { d = await r.json(); } catch(e) { d = { success: false }; }
+  if (r.status === 403) {
+    // 后端按 fnOS 网关的 X-Trim-Isadmin 头拒绝了非管理员
+    const msg = d.error || '仅管理员可使用 LXC 容器管理';
+    showAdminOnlyNotice(msg);
+    const err = new Error(msg);
+    err.status = 403;
+    throw err;
+  }
   if (!r.ok && !d.success) throw new Error(d.error || `HTTP ${r.status}`);
   if (!d.success) throw new Error(d.error || '请求失败');
   return d;
+}
+// 非管理员访问：页面顶部常驻提示（只插一次），并弹一次 toast
+let adminNoticeShown = false;
+function showAdminOnlyNotice(msg) {
+  if (adminNoticeShown) return;
+  adminNoticeShown = true;
+  const bar = document.createElement('div');
+  bar.id = 'admin-only-notice';
+  bar.setAttribute('role', 'alert');
+  bar.style.cssText = 'position:fixed;top:0;left:0;right:0;z-index:10000;padding:10px 16px;'
+    + 'background:#d93026;color:#fff;text-align:center;font-size:14px;';
+  bar.textContent = msg + '：当前飞牛账号不是管理员，请使用管理员账号登录后再打开本应用。';
+  document.body.appendChild(bar);
+  toast(msg, 'error');
 }
 async function lxc(url, method = 'GET', body) { return api(method, `${API}${url}`, body); }
 async function sys(url, method = 'GET', body) { return api(method, `${SYS_API}${url}`, body); }
@@ -1111,8 +1134,10 @@ async function openTerminal(name) {
   // 用 ArrayBuffer 交给 xterm 自己做 UTF-8 解码：逐块 readAsText 会把跨块的中文字符拆坏
   ws.binaryType = 'arraybuffer';
   termSocket = ws;
+  let wsOpened = false;
 
   termSocket.onopen = () => {
+    wsOpened = true;
     // 发初始终端大小
     try {
       const dims = termInstance.fitAddon ? termInstance.fitAddon.proposeDimensions() : null;
@@ -1138,6 +1163,8 @@ async function openTerminal(name) {
   termSocket.onclose = () => {
     // 旧连接的 onclose 可能晚于新连接建立才触发，不能把新连接清掉
     if (termSocket === ws) termSocket = null;
+    // 浏览器拿不到 WebSocket 握手的 HTTP 状态码；已知是非管理员时给出明确原因
+    if (!wsOpened && adminNoticeShown) termInstance.write('\r\n仅管理员可使用 LXC 容器管理（终端连接被拒绝）\r\n');
     termInstance.write('\r\n\u2501\u2501\u2501 \u8fde\u63a5\u5df2\u5173\u95ed \u2501\u2501\u2501\r\n');
   };
 
@@ -1443,6 +1470,7 @@ async function saveMetaOrder() {
 async function renderDetailConfig(body) {
   const r = await lxc(`/${encodeURIComponent(currentContainer)}/config`);
   const lines = r.data || [];
+  configEditorOriginal = lines.join('\n');
   body.innerHTML = `
     <p class="info-text">编辑容器配置文件。保存后将重启容器生效。</p>
     <textarea id="config-editor" class="config-editor" spellcheck="false">${esc(lines.join('\n'))}</textarea>
@@ -1451,16 +1479,47 @@ async function renderDetailConfig(body) {
     </div>`;
 }
 
+let configEditorOriginal = '';
+
+// 解析成 [key, value] 列表（保留同一键的多行，跳过注释和空行）
+function parseConfigPairs(text) {
+  const pairs = [];
+  text.split('\n').forEach(line => {
+    const m = line.match(/^\s*(\w[\w.]*)\s*=\s*(.*?)\s*$/);
+    if (m) pairs.push([m[1], m[2]]);
+  });
+  return pairs;
+}
+
+// 编辑前后做差：同一键前后都只有一行且值变了 → updates；其余新增行 → adds，被删除的行 → removes
+function diffConfig(before, after) {
+  const count = (pairs, key) => pairs.filter(p => p[0] === key).length;
+  const left = [...before], added = [];
+  for (const p of after) {
+    const i = left.findIndex(q => q[0] === p[0] && q[1] === p[1]);
+    if (i >= 0) left.splice(i, 1); else added.push(p);
+  }
+  const updates = {}, adds = [], removes = [];
+  for (const [k, v] of added) {
+    if (count(before, k) === 1 && count(after, k) === 1 && left.some(q => q[0] === k)) updates[k] = v;
+    else adds.push({ key: k, value: v });
+  }
+  for (const [k, v] of left) if (!(k in updates)) removes.push({ key: k, value: v });
+  return { updates, adds, removes };
+}
+
 async function saveConfig() {
   const v = document.getElementById('config-editor').value;
-  const updates = {};
-  v.split('\n').forEach(line => {
-    const m = line.match(/^\s*(\w[\w.]*)\s*=\s*(.+)\s*$/);
-    if (m) updates[m[1].trim()] = m[2].trim();
-  });
+  const diff = diffConfig(parseConfigPairs(configEditorOriginal), parseConfigPairs(v));
+  if (!Object.keys(diff.updates).length && !diff.adds.length && !diff.removes.length) {
+    toast('配置没有变化', 'info');
+    return;
+  }
+  if (diff.adds.some(a => !a.value)) { toast('新增的配置行缺少值', 'error'); return; }
   try {
-    await lxc(`/${encodeURIComponent(currentContainer)}/config`, 'PUT', { updates });
-    toast('配置已保存', 'success');
+    const r = await lxc(`/${encodeURIComponent(currentContainer)}/config`, 'PUT', diff);
+    configEditorOriginal = v;
+    toast(r.message || '配置已保存', 'success');
   } catch(e) { toast('保存失败: ' + e.message, 'error'); }
 }
 
@@ -2267,6 +2326,7 @@ async function loadSettings() {
     configureStoragePicker('stg', zfsPoolsData, s);
     document.getElementById('settings-loading').style.display = 'none';
     document.getElementById('settings-form').style.display = 'block';
+    refreshMigrateResumeBanner();
   } catch(e) {
     document.getElementById('settings-loading').innerHTML = `<p>加载设置失败: ${esc(e.message)}</p>`;
   }
@@ -2330,7 +2390,7 @@ async function handleSaveSettings(e) {
   e.preventDefault();
   const data = {
     lxc_path: document.getElementById('stg-path').value,
-    cache_dir: document.getElementById('stg-cache').value,
+    cache_dir: document.getElementById('stg-cache').value.trim(),
     zfs_pool: document.getElementById('stg-zfs-pool').value,
     lxc_mirror: document.getElementById('stg-lxc-mirror').value,
     backup_path: document.getElementById('stg-backup-path').value.trim(),
@@ -2368,6 +2428,40 @@ async function handleSaveSettings(e) {
 
 // ═══════════ BACKUP MIGRATION ═══════════
 let backupMigrateTimer = null;
+let interruptedMigration = null;  // 上次被后端重启中断的迁移记录（来自 /backups/migrate/progress）
+
+// 设置页：存在被中断的迁移且旧路径下仍有备份时，显示「继续迁移 / 忽略」提示条
+async function refreshMigrateResumeBanner() {
+  const box = document.getElementById('stg-migrate-resume');
+  if (!box) return;
+  let t = null;
+  try { t = (await sys('/backups/migrate/progress')).data || {}; } catch(e) { console.warn('读取迁移记录失败:', e); }
+  interruptedMigration = (t && t.status === 'interrupted' && t.from && (t.remaining || 0) > 0) ? t : null;
+  box.hidden = !interruptedMigration;
+  if (!interruptedMigration) return;
+  document.getElementById('stg-migrate-resume-text').textContent =
+    `上次备份迁移未完成：${t.from} → ${t.to || '（未知）'}，剩余 ${t.remaining} 份`;
+}
+
+function resumeBackupMigration() {
+  const t = interruptedMigration;
+  if (!t) return;
+  const current = normPath(t.current_backup_path || (loadedSettings && loadedSettings.backup_path));
+  if (!current) { toast('当前没有设置备份路径', 'error'); return; }
+  if (normPath(t.to) === current) { startBackupMigration(t.from, current); return; }
+  confirm(`上次迁移的目标是 ${t.to || '（未知）'}，但当前备份路径已改为 ${current}。`
+    + `继续迁移将把 ${t.from} 下剩余的 ${t.remaining} 份备份迁移到当前路径 ${current}。是否以当前路径为准继续？`,
+    () => startBackupMigration(t.from, current),
+    { title: '继续迁移备份', action: '以当前路径为准继续', danger: false });
+}
+
+async function dismissBackupMigration() {
+  try {
+    await sys('/backups/migrate', 'DELETE');
+    toast('已忽略未完成的迁移记录（旧备份仍保留在原处）', 'info');
+  } catch(e) { toast('操作失败: ' + e.message, 'error'); }
+  refreshMigrateResumeBanner();
+}
 async function startBackupMigration(from, to) {
   try {
     await sys('/backups/migrate', 'POST', { from, to });
@@ -2376,6 +2470,7 @@ async function startBackupMigration(from, to) {
     if (!/进行中/.test(e.message)) { toast('迁移启动失败: ' + e.message, 'error'); return; }
     toast(e.message, 'warning');
   }
+  refreshMigrateResumeBanner();
   openBackupMigrateModal();
 }
 
@@ -2447,7 +2542,7 @@ async function pollBackupMigrate() {
     document.getElementById('bmig-bytes').textContent = `${fmtBytes(db)} / ${fmtBytes(tb)}`;
     document.getElementById('bmig-current').textContent = t.current ? '当前：' + t.current : '';
     document.getElementById('bmig-status').textContent = t.msg || t.status || '';
-    if (t.status === 'done' || t.status === 'error' || t.status === 'idle') {
+    if (t.status === 'done' || t.status === 'error' || t.status === 'idle' || t.status === 'interrupted') {
       document.getElementById('bmig-title').textContent = t.status === 'idle' ? '迁移备份' : '迁移结束';
       document.getElementById('bmig-close').textContent = '关闭';
       const skipped = t.skipped || [], failed = t.failed || [];
@@ -2459,10 +2554,11 @@ async function pollBackupMigrate() {
       for (const f of skipped) lines.push(`<div>– ${esc(f.file || '')}：${esc(f.reason || '')}（旧文件仍在 ${esc(t.from || '旧路径')}）</div>`);
       document.getElementById('bmig-report').innerHTML = lines.join('');
       if (t.status === 'done') toast(t.msg || '备份迁移完成', 'success');
-      else if (t.status === 'error') toast(t.msg || '备份迁移有失败项', 'error');
+      else if (t.status === 'error' || t.status === 'interrupted') toast(t.msg || '备份迁移有失败项', 'error');
       if (t.status !== 'idle') {
         if (document.getElementById('backup-select')) loadBackupList().catch(() => {});
       }
+      refreshMigrateResumeBanner();
       return;
     }
   }
@@ -2511,7 +2607,7 @@ async function handleSaveWizardSettings(e) {
   btn.textContent = '保存中...';
   const data = {
     lxc_path: document.getElementById('wiz-path').value,
-    cache_dir: document.getElementById('wiz-cache').value,
+    cache_dir: document.getElementById('wiz-cache').value.trim(),
     zfs_pool: document.getElementById('wiz-zfs-pool').value,
     lxc_mirror: document.getElementById('wiz-lxc-mirror').value,
     backup_path: document.getElementById('wiz-backup-path').value.trim(),

@@ -44,6 +44,19 @@
 2. 飞牛桌面 → **应用中心** → 左下角 **手动安装**，上传 `.fpk` 安装。首次安装只会补装缺少的 `lxc`、`lxcfs`、`python3-aiohttp`（`--no-install-recommends`，不装推荐包）；安装前先用 `apt-get -s` 模拟，**只要会移除任何现有系统包就整体取消**并在提示里列出包名。应用以 root 运行（`config/privilege`），不创建系统账号、不写 sudoers；装上 `lxc` 后 Debian 默认启用的 `lxc-net`（`lxcbr0` NAT 网桥）保持原样。
 3. 打开应用，选一下存放容器的 Btrfs 存储卷（如 `/vol1`），去「镜像模板」下个系统模板就能创建容器了。
 
+## 备份路径与本地模板路径
+
+- 默认是 `<LXC 容器路径>/bak` 与 `<LXC 容器路径>/template`，由应用自动创建。
+- 自定义路径填文件夹的**原始路径**（存储空间 N 对应 `/volN`，个人文件夹在 `/volN/1000` 下），必须**已存在、可写**，并且位于某个存储空间的文件夹内：不能是 `/volN` 根目录，不能在 `/volN/@app*`、`/var/apps` 或某个容器目录里。不满足时保存会被拒绝并说明原因；应用不会创建、也不会改动自定义文件夹的属主和 ACL。
+- 修改备份路径时可选择把旧备份迁移过去；迁移过程中若后端重启，设置页会提示「上次备份迁移未完成」，可继续迁移或忽略。
+
+## 安全模型
+
+- **以 root 运行**：btrfs 子卷/快照、`lxc-*`、`xz`、OVS 端口、`apt` 升级 LXC 都需要 root，服务账号给不了真正的隔离。
+- **socket 仅 root 可连**：后端 Unix socket 权限为 `0660 root:root`，只有 root 与以 root 运行的飞牛统一网关能连接，普通本地用户无法直连这个 root API。
+- **仅管理员可用**：网关转发的请求带 `X-Trim-Isadmin`，非管理员访问任何 `/api/*`（含网页终端）都返回 403；终端会话在建连时绑定网关 UID 并记入日志。
+- **输入校验**：容器/快照/备份/模板名严格校验，文件读写删除前 `realpath` 确认仍在对应目录内并拒绝符号链接；容器配置编辑禁止 `lxc.hook.*`、`lxc.mount.fstab`、挂载 `/volN/` 以外的宿主路径、把 rootfs 移出容器目录、`lxc.include` 引用 `/usr/share/lxc/config/` 以外的文件；镜像源只接受 http/https。
+
 ## 文档目录
 
 细节不堆在首页了，按需看：
@@ -51,7 +64,6 @@
 - [与原版 fnos-lxc 的差异 & 飞牛 FPK 打包避坑记录](./docs/与原版的差异.md)（存储替换细节、OVS 网桥原理、应用中心升级崩溃原因）
 - [后端 REST API 清单](./API_DESIGN.md)
 - [功能实现计划](./PLAN.md)
-- [MCP 工具脚本 (`mcp/fnlxc_mcp.py`)](./mcp/fnlxc_mcp.py)（可选，给 Claude / DeepSeek 等 AI 助手通过 Unix Socket 调容器用的，14 个工具，支持 `--selftest`）
 
 ## 目录结构
 
@@ -67,7 +79,6 @@ fnos-lxc-manager/
 ├── config/                   # 权限与资源声明
 ├── wizard/                   # 安装与三档卸载向导
 ├── templates/lxc-local       # 本地缓存建容器脚本
-├── mcp/fnlxc_mcp.py          # 可选 MCP Server
 └── tests/test_runtime.py     # 单元测试
 ```
 

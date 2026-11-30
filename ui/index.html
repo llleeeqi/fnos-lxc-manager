@@ -18,7 +18,7 @@
   }
 })();
 </script>
-<link rel="stylesheet" href="/app/lxcmanager/style.css?v=148">
+<link rel="stylesheet" href="/app/lxcmanager/style.css?v=150">
 <link rel="icon" href="/app/lxcmanager/assets/ICON-64.PNG" type="image/png">
 </head>
 <body>
@@ -381,13 +381,21 @@
             </div>
             <div class="form-group">
               <label for="stg-cache">本地模板路径</label>
-              <input type="text" id="stg-cache" placeholder="/vol1/1000/lxc/template">
-              <div class="help-text">Proxmox 模板下载后存放的目录</div>
+              <input type="text" id="stg-cache" placeholder="/vol1/1000/lxc/template" aria-describedby="stg-cache-hint">
+              <div class="help-text" id="stg-cache-hint">填写文件夹原始路径</div>
             </div>
             <div class="form-group span-2">
               <label for="stg-backup-path">备份路径</label>
               <input type="text" id="stg-backup-path" placeholder="/vol1/1000/lxc/bak" aria-describedby="stg-backup-hint">
               <div class="help-text" id="stg-backup-hint">填写文件夹原始路径</div>
+            </div>
+            <div class="form-group span-2" id="stg-migrate-resume" role="status" hidden
+                 style="padding:10px 12px;border-radius:var(--radius);background:var(--warning-subtle);border:1px solid var(--warning)">
+              <div id="stg-migrate-resume-text"></div>
+              <div style="display:flex;gap:8px;margin-top:8px">
+                <button type="button" class="btn btn-primary btn-sm" onclick="resumeBackupMigration()">继续迁移</button>
+                <button type="button" class="btn btn-secondary btn-sm" onclick="dismissBackupMigration()">忽略</button>
+              </div>
             </div>
           </div>
         </div>
@@ -476,7 +484,8 @@
           </div>
           <div class="form-group">
             <label for="wiz-cache">本地模板路径</label>
-            <input type="text" id="wiz-cache" placeholder="/vol1/1000/lxc/template" required>
+            <input type="text" id="wiz-cache" placeholder="/vol1/1000/lxc/template" required aria-describedby="wiz-cache-hint">
+            <div class="help-text" id="wiz-cache-hint">填写文件夹原始路径</div>
           </div>
           <div class="form-group span-2">
             <label for="wiz-backup-path">备份路径</label>
@@ -520,6 +529,6 @@
   </div>
 </div>
 
-<script src="/app/lxcmanager/app.js?v=148"></script>
+<script src="/app/lxcmanager/app.js?v=150"></script>
 </body>
 </html>

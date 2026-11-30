@@ -13,6 +13,7 @@ import json
 import logging
 import logging.handlers  # RotatingFileHandler
 import os
+import posixpath
 import pty
 import re
 import shlex
@@ -88,7 +89,7 @@ APP_ROOT = os.path.normpath(os.environ.get("TRIM_APPDEST", os.path.join(os.path.
 UI_DIR = os.path.join(APP_ROOT, "ui")
 
 # 版本号：build.sh 把 manifest 的 version 写进 app/.version，优先读它；常量只是兜底
-APP_VERSION_FALLBACK = "2.7.3"
+APP_VERSION_FALLBACK = "2.7.5"
 
 
 def _read_app_version():
@@ -211,7 +212,7 @@ def subvol_is(path):
 
 def _validate_zfs_pool_name(pool):
     """校验卷名是否合法（保留旧接口名）"""
-    return bool(re.match(r'^[a-zA-Z][a-zA-Z0-9._-]*$', pool))
+    return isinstance(pool, str) and bool(re.fullmatch(r'[a-zA-Z][a-zA-Z0-9._-]*', pool))
 
 
 def _container_name_of(dataset):
@@ -248,11 +249,11 @@ def snap_path(dataset, snap):
 
 
 def _valid_name(name):
-    return bool(name) and bool(re.match(r"^[a-zA-Z0-9][-a-zA-Z0-9_.]*$", name))
+    return validate_container_name(name)
 
 
 def _valid_snap(snap):
-    return bool(snap) and bool(re.match(r"^[a-zA-Z0-9_.-]+$", snap)) and ".." not in snap
+    return isinstance(snap, str) and bool(re.fullmatch(r"[a-zA-Z0-9_.-]{1,128}", snap)) and ".." not in snap and snap not in (".", "..")
 
 
 def detect_zfs_pool(preferred_pool=None):
@@ -918,8 +919,13 @@ def start_backup_task(name):
             return
         try:
             settings = load_settings()
-            backup_dir = os.path.join(settings.get("backup_path", "/vol1/1000/lxc/bak"), name)
+            backup_root = settings.get("backup_path", "/vol1/1000/lxc/bak")
+            backup_dir = os.path.join(backup_root, name)
             os.makedirs(backup_dir, exist_ok=True)
+            # 写入目标的父目录同样校验：<备份路径>/<容器名> 若是指向别处的符号链接则拒绝
+            if os.path.islink(backup_dir) or not _is_within(os.path.realpath(backup_dir), os.path.realpath(backup_root)):
+                _fail(task, f"备份目录 {backup_dir} 是符号链接或越出备份路径，已拒绝写入")
+                return
         except Exception as e:
             _fail(task, f"创建备份目录失败: {e}")
             return
@@ -1324,7 +1330,8 @@ def ensure_storage(pool=None, lxc_path=None, backup_path=None, cache_dir=None):
     # （handle_put_settings 已校验），不创建、也不改它的属主/ACL
     if backup_path and is_default_backup_path(backup_path, lxc_path):
         dirs.append(backup_path)
-    if cache_dir:
+    # 模板路径同理：只有默认 <lxc_path>/template 自动创建并授权
+    if cache_dir and is_default_cache_dir(cache_dir, lxc_path):
         dirs.append(cache_dir)
 
     for d in dirs:
@@ -2478,20 +2485,152 @@ def list_backups(name):
         return []
     files = []
     for f in sorted(glob.glob(os.path.join(backup_dir, "*.zfs.xz"))):
-        stat = os.stat(f)
+        # 只列合法备份文件名的普通文件（符号链接、目录不列，后续恢复/删除接口也会拒绝）
+        if not parse_backup_filename(os.path.basename(f)):
+            continue
+        try:
+            st = os.lstat(f)
+        except OSError:
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            continue
         files.append({
             "filename": os.path.basename(f),
-            "size": stat.st_size,
-            "created_at": datetime.datetime.fromtimestamp(stat.st_mtime).isoformat(),
+            "size": st.st_size,
+            "created_at": datetime.datetime.fromtimestamp(st.st_mtime).isoformat(),
         })
     return files
 
 def parse_backup_filename(filename):
-    """从备份文件名解析信息。format: HH.MM.SS_YYYY-MM-DD_containername.zfs.xz"""
-    m = re.match(r"([\d.]+)_([\d-]+)_(.+)\.(?P<ext>zfs)\.xz$", filename)
-    if m:
+    """从备份文件名解析信息。format: HH.MM.SS_YYYY-MM-DD_containername.zfs.xz
+    整串匹配，且容器名部分必须是合法容器名（不含 / 等，可直接用作目录名）"""
+    if not isinstance(filename, str):
+        return None
+    m = re.fullmatch(r"([\d.]+)_([\d-]+)_(.+)\.(?P<ext>zfs)\.xz", filename)
+    if m and validate_container_name(m.group(3)):
         return {"time": m.group(1), "date": m.group(2), "container": m.group(3), "ext": m.group("ext")}
     return None
+
+
+# ── 路径安全辅助 ─────────────────────────────────
+# 用户给的文件名先过严格正则，拼到根目录后再 realpath 确认仍在根目录内；打开时尽量 O_NOFOLLOW，
+# 符号链接与非普通文件一律拒绝。
+SAFE_FILENAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.+-]{0,254}")
+TEMPLATE_FILENAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.+-]{0,250}\.tar\.(?:xz|gz|zst)")
+O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+
+
+def proxmox_template_url(tar_file, client_url=None):
+    """模板下载地址 = PROXMOX_MIRROR + 校验过的文件名。返回 (url, err)。
+    client_url 若提供必须与拼出的地址一致（兼容旧前端照传 tar_url），否则拒绝。"""
+    if not isinstance(tar_file, str) or ".." in tar_file or not TEMPLATE_FILENAME_RE.fullmatch(tar_file):
+        return None, "模板文件名格式无效"
+    url = PROXMOX_MIRROR + tar_file
+    if client_url not in (None, "") and client_url != url:
+        return None, "下载地址必须来自内置模板镜像源"
+    return url, None
+
+
+def validate_mirror_url(url):
+    """镜像源只允许 http/https + 主机名 + 普通路径（拒绝 file:// 等协议、凭据、查询串、空白与引号）。合格返回 None"""
+    if not isinstance(url, str) or not re.fullmatch(
+            r"https?://[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?(?::[0-9]{1,5})?(?:/[A-Za-z0-9._~%/+-]*)?", url):
+        return "镜像源必须是 http:// 或 https:// 开头的地址（只含主机名与路径）"
+    return None
+
+
+def _is_within(path, root):
+    path, root = os.path.normcase(path), os.path.normcase(root).rstrip("\\/")
+    return path == root or path.startswith(root + os.sep)
+
+
+def safe_file_under(root, *parts, must_exist=True, pattern=SAFE_FILENAME_RE):
+    """root/<parts...> 的安全定位。返回 (path, http_status, err)：成功时 status=200、err=None。
+    - 每段名字必须整串匹配 pattern（最后一段）/ SAFE_FILENAME_RE（中间段），且不含 ".."
+    - realpath 后必须仍在 realpath(root) 之内（防符号链接逃逸）
+    - must_exist：必须是普通文件（lstat，不跟随符号链接）；否则若已存在也必须是普通文件"""
+    if not isinstance(root, str) or not root:
+        return None, 500, "根目录未配置"
+    for i, p in enumerate(parts):
+        rx = pattern if i == len(parts) - 1 else SAFE_FILENAME_RE
+        if not isinstance(p, str) or ".." in p or not rx.fullmatch(p):
+            return None, 400, "文件名格式无效"
+    path = os.path.join(root, *parts)
+    if not _is_within(os.path.realpath(path), os.path.realpath(root)):
+        return None, 400, "文件路径越出允许的目录"
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        if must_exist:
+            return None, 404, "文件未找到"
+        return path, 200, None
+    except OSError as e:
+        return None, 400, f"无法访问文件: {e}"
+    if not stat.S_ISREG(st.st_mode):
+        return None, 400, "目标不是普通文件（拒绝符号链接、目录等）"
+    return path, 200, None
+
+
+def open_nofollow(path, mode="rb"):
+    """只读打开普通文件，不跟随最后一级符号链接（O_NOFOLLOW），打开后再 fstat 确认是普通文件"""
+    fd = os.open(path, os.O_RDONLY | O_NOFOLLOW | getattr(os, "O_BINARY", 0))
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(errno.EINVAL, "不是普通文件", path)
+        return os.fdopen(fd, mode)
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _resolve_host_path(p):
+    """宿主路径规范化：必须是 / 开头的绝对路径；posixpath.normpath，在 Linux 上再 realpath 解析符号链接"""
+    if not isinstance(p, str) or not p.startswith("/") or any(c in p for c in "\r\n\0"):
+        return None
+    norm = posixpath.normpath(p)
+    if norm.startswith("//"):
+        norm = "/" + norm.lstrip("/")
+    if os.name == "posix":
+        norm = os.path.realpath(norm)
+    return norm
+
+
+_VOL_DATA_RE = re.compile(r"/vol[0-9]+/[^/].*")
+_VOL_APP_RE = re.compile(r"/vol[0-9]+/@[^/]*(?:/.*)?")
+
+
+def is_vol_data_path(real):
+    """位于某个存储空间数据区 /volN/<...> 之下（不等于 /volN 本身，不在 /volN/@app* 等系统目录下）"""
+    return bool(real) and bool(_VOL_DATA_RE.fullmatch(real)) and not _VOL_APP_RE.fullmatch(real)
+
+
+def storage_location_error(path, lxc_path, label):
+    """自定义备份/模板路径的位置校验：realpath 后必须在 /volN/ 数据区下；不得是 /volN 根、/volN/@app*、
+    /var/apps 下；不得是 LXC 容器路径本身或某个容器目录内部。合格返回 None。"""
+    real = _resolve_host_path(path)
+    if not real:
+        return f"{label}必须是以 / 开头的绝对路径"
+    if real == "/var/apps" or real.startswith("/var/apps/"):
+        return f"{label}不能位于应用目录 /var/apps 下：{path}"
+    if _VOL_APP_RE.fullmatch(real):
+        return f"{label}不能位于存储空间的系统目录（/volN/@app* 等）下：{path}"
+    if re.fullmatch(r"/vol[0-9]+", real):
+        return f"{label}不能是存储空间根目录 {real}，请在其中选择一个文件夹"
+    if not is_vol_data_path(real):
+        return f"{label}必须位于存储空间（/vol1、/vol2 …）中的文件夹内：{path}"
+    lxc_real = _resolve_host_path(lxc_path) if lxc_path else None
+    if lxc_real:
+        if real == lxc_real:
+            return f"{label}不能与 LXC 容器路径相同：{path}"
+        if real.startswith(lxc_real.rstrip("/") + "/"):
+            first = real[len(lxc_real.rstrip("/")) + 1:].split("/", 1)[0]
+            if first.startswith(".") or _looks_like_container_dir(os.path.join(lxc_path, first)):
+                return f"{label}不能位于容器 {first} 的目录内：{path}"
+    return None
+
+
+def _looks_like_container_dir(cdir):
+    return os.path.isfile(os.path.join(cdir, "config")) or os.path.isdir(os.path.join(cdir, "rootfs"))
 
 
 def rotate_backups(name):
@@ -2532,24 +2671,52 @@ def is_default_backup_path(backup_path, lxc_path):
     return os.path.normpath(backup_path) == default_backup_path(lxc_path)
 
 
-def check_existing_backup_dir(path):
-    """用户自定义的备份目录必须已存在、是文件夹、可写；不帮用户创建。返回错误文本，合格返回 None"""
+def _check_existing_user_dir(path, label):
+    """用户自定义目录必须已存在、是文件夹、可写；不帮用户创建。返回错误文本，合格返回 None"""
     real = os.path.realpath(path)
     if not os.path.exists(real):
-        return (f"备份路径不存在：{path}。请先在 fnOS 文件管理中创建该文件夹，"
+        return (f"{label}不存在：{path}。请先在 fnOS 文件管理中创建该文件夹，"
                 f"再填写它的完整路径（存储空间 N 对应 /volN，个人文件夹在 /volN/1000 下）")
     if not os.path.isdir(real):
-        return f"备份路径不是文件夹：{path}"
+        return f"{label}不是文件夹：{path}"
     if not os.access(real, os.W_OK | os.X_OK):
-        return f"备份路径不可写：{path}。请在文件管理中检查该文件夹的权限"
+        return f"{label}不可写：{path}。请在文件管理中检查该文件夹的权限"
     return None
+
+
+def check_existing_backup_dir(path):
+    return _check_existing_user_dir(path, "备份路径")
 
 
 def validate_backup_path_setting(backup_path, lxc_path):
     """保存设置时校验 backup_path：默认 <lxc_path>/bak 由应用自动创建，其余必须是已存在的可写目录"""
     if is_default_backup_path(backup_path, lxc_path):
         return None
-    return check_existing_backup_dir(backup_path)
+    return storage_location_error(backup_path, lxc_path, "备份路径") or check_existing_backup_dir(backup_path)
+
+
+def default_cache_dir(lxc_path):
+    """由 lxc_path 推导的默认本地模板目录 <lxc_path>/template"""
+    if not lxc_path:
+        return ""
+    return os.path.join(os.path.normpath(lxc_path), "template")
+
+
+def is_default_cache_dir(cache_dir, lxc_path):
+    if not cache_dir or not lxc_path:
+        return False
+    return os.path.normpath(cache_dir) == default_cache_dir(lxc_path)
+
+
+def check_existing_cache_dir(path):
+    return _check_existing_user_dir(path, "本地模板路径")
+
+
+def validate_cache_dir_setting(cache_dir, lxc_path):
+    """保存设置时校验 cache_dir：与 backup_path 同一套规则（默认 <lxc_path>/template 自动创建）"""
+    if is_default_cache_dir(cache_dir, lxc_path):
+        return None
+    return storage_location_error(cache_dir, lxc_path, "本地模板路径") or check_existing_cache_dir(cache_dir)
 
 
 def iter_backup_files(base):
@@ -2646,10 +2813,21 @@ def _copy_backup_file(src, dst, on_bytes=None):
             pass
 
 
-def migrate_backups(src, dst, progress=None):
+def _same_backup_copy(sp, tp):
+    """续传判定：目标是普通文件，且大小、修改时间与源一致（_copy_backup_file 在 replace 前已 fsync 并保留 mtime），
+    说明上次迁移已完整复制、只是没来得及删源。"""
+    try:
+        s, t = os.stat(sp), os.lstat(tp)
+    except OSError:
+        return False
+    return stat.S_ISREG(t.st_mode) and s.st_size == t.st_size and abs(s.st_mtime - t.st_mtime) < 1.0
+
+
+def migrate_backups(src, dst, progress=None, resume=False):
     """把 src/<容器名>/<备份文件> 移到 dst/<容器名>/ 下。
     同一文件系统 os.rename；跨文件系统复制+校验后删源。单个文件失败保留源文件并继续。
-    源容器子目录只在变空后 rmdir；从不删除 src 本身。progress(task_dict) 在进度变化时回调。"""
+    源容器子目录只在变空后 rmdir；从不删除 src 本身。progress(task_dict) 在进度变化时回调。
+    resume=True（续传被中断的迁移）时，目标已有大小与修改时间一致的同名文件视为上次已复制完成，直接删源。"""
     files = list(iter_backup_files(src))
     task = {
         "total": len(files), "done": 0, "moved": 0,
@@ -2676,7 +2854,16 @@ def migrate_backups(src, dst, progress=None):
         tp = os.path.join(tdir, fn)
         try:
             os.makedirs(tdir, exist_ok=True)
-            if os.path.lexists(tp):
+            if os.path.islink(tdir) or not _is_within(os.path.realpath(tdir), os.path.realpath(dst)):
+                raise OSError(f"目标子目录 {tdir} 是符号链接或越出新备份路径，已拒绝写入")
+            if resume and os.path.lexists(tp) and _same_backup_copy(sp, tp):
+                try:
+                    os.unlink(sp)
+                except OSError as ue:
+                    raise OSError(f"新路径已有完整副本，但删除旧文件失败: {ue}")
+                task["moved"] += 1
+                logger.info("续传迁移：目标已有完整副本，删除旧文件 %s", sp)
+            elif os.path.lexists(tp):
                 task["skipped"].append({"file": rel, "reason": "目标已存在同名文件"})
                 logger.info("迁移备份跳过（目标已存在）: %s", tp)
             else:
@@ -2725,13 +2912,14 @@ def backup_migration_running():
     return _backup_migrate_running
 
 
-def _backup_migrate_runner(src, dst, started_at):
+def _backup_migrate_runner(src, dst, started_at, resume=False):
     global _backup_migrate_running
-    base = {"status": "running", "from": src, "to": dst, "started_at": started_at, "msg": "正在迁移备份..."}
+    base = {"status": "running", "from": src, "to": dst, "started_at": started_at, "resumed": bool(resume),
+            "msg": "正在继续上次未完成的迁移..." if resume else "正在迁移备份..."}
     try:
         def _progress(t):
             _save_task(*MIGRATE_TASK, {**base, **t})
-        result = migrate_backups(src, dst, _progress)
+        result = migrate_backups(src, dst, _progress, resume=resume)
         n_ok, n_skip, n_fail = result["moved"], len(result["skipped"]), len(result["failed"])
         msg = f"迁移完成：成功 {n_ok}，跳过 {n_skip}，失败 {n_fail}"
         _save_task(*MIGRATE_TASK, {**base, **result, "status": "done" if not n_fail else "error",
@@ -2778,15 +2966,19 @@ def start_backup_migration(src, dst, current_backup_path=None, run_async=True):
         if busy_restore:
             raise _MigrateBusy(f"容器 {', '.join(sorted(busy_restore))} 正在从备份恢复，请等待完成后再迁移")
         started_at = int(time.time())
+        # 上次同一来源的迁移被中断 → 本次按续传处理（目标已有完整副本的直接删源）
+        prev = _load_task(*MIGRATE_TASK)
+        resume = (isinstance(prev, dict) and prev.get("status") == "interrupted"
+                  and isinstance(prev.get("from"), str) and os.path.normpath(prev["from"]) == src)
         # 先同步写一次 running，免得前端第一次轮询读到上一次的结果
         _save_task(*MIGRATE_TASK, {"status": "running", "from": src, "to": dst, "started_at": started_at,
-                                   "msg": "正在准备迁移...", "total": 0, "done": 0, "moved": 0,
+                                   "resumed": resume, "msg": "正在准备迁移...", "total": 0, "done": 0, "moved": 0,
                                    "total_bytes": 0, "done_bytes": 0, "current": "", "skipped": [], "failed": []})
         if run_async:
-            threading.Thread(target=_backup_migrate_runner, args=(src, dst, started_at),
+            threading.Thread(target=_backup_migrate_runner, args=(src, dst, started_at, resume),
                              daemon=True, name="backup-migrate").start()
         else:
-            _backup_migrate_runner(src, dst, started_at)
+            _backup_migrate_runner(src, dst, started_at, resume)
     except _MigrateBusy as e:
         with _backup_migrate_lock:
             _backup_migrate_running = False
@@ -2807,10 +2999,85 @@ def backup_migration_progress():
     if not task:
         return {"status": "idle", "msg": "没有迁移任务", "running": _backup_migrate_running}
     if task.get("status") == "running" and not _backup_migrate_running:
-        task["status"] = "error"
-        task["msg"] = "后端在迁移过程中重启，迁移被中断：未迁移的文件仍留在旧路径（新路径下可能残留 .tmp 临时文件，可手动删除）"
+        # 正常情况下启动时 mark_interrupted_backup_migration 已改写；这里兜底只改返回值
+        task["status"] = "interrupted"
+        task["msg"] = INTERRUPTED_MIGRATE_MSG
+    if task.get("status") == "interrupted":
+        src = task.get("from")
+        task["remaining"] = backup_summary(src)["count"] if isinstance(src, str) and os.path.isabs(src) else 0
+        task["current_backup_path"] = load_settings().get("backup_path", "")
     task["running"] = _backup_migrate_running
     return task
+
+
+INTERRUPTED_MIGRATE_MSG = "后端在迁移过程中重启，迁移被中断：未迁移的文件仍留在旧路径，可在设置页继续迁移"
+
+
+def cleanup_migration_tmp(base):
+    """删除迁移残留的临时文件：只删 <base>/<合法容器名>/<合法备份文件名>.tmp 这种精确模式的普通文件
+    （备份文件名里的容器名必须与目录一致；符号链接、目录、其他文件一律不动）。返回删掉的相对路径列表。"""
+    removed = []
+    if not isinstance(base, str) or not os.path.isabs(base) or os.path.islink(base) or not os.path.isdir(base):
+        return removed
+    try:
+        containers = sorted(os.listdir(base))
+    except OSError:
+        return removed
+    for c in containers:
+        if not validate_container_name(c):
+            continue
+        cdir = os.path.join(base, c)
+        if os.path.islink(cdir) or not os.path.isdir(cdir):
+            continue
+        try:
+            names = sorted(os.listdir(cdir))
+        except OSError:
+            continue
+        for fn in names:
+            if not fn.endswith(".tmp"):
+                continue
+            parsed = parse_backup_filename(fn[:-len(".tmp")])
+            if not parsed or parsed.get("container") != c:
+                continue
+            fp = os.path.join(cdir, fn)
+            try:
+                if not stat.S_ISREG(os.lstat(fp).st_mode):
+                    continue
+                os.unlink(fp)
+                removed.append(f"{c}/{fn}")
+                logger.info("清理迁移残留临时文件: %s", fp)
+            except OSError as e:
+                logger.warning("清理迁移临时文件失败 %s: %s", fp, e)
+    return removed
+
+
+def mark_interrupted_backup_migration():
+    """服务启动时：上次还在 running 的备份迁移已随进程中断 → 标记 interrupted（保留 from/to 与已完成/失败信息），
+    并清理目标路径下迁移产生的 .tmp 残留。返回改写后的任务，没有中断任务返回 None。"""
+    task = _load_task(*MIGRATE_TASK)
+    if not isinstance(task, dict) or task.get("status") != "running" or _backup_migrate_running:
+        return None
+    cleaned = cleanup_migration_tmp(task.get("to"))
+    task.update({"status": "interrupted", "msg": INTERRUPTED_MIGRATE_MSG, "current": "",
+                 "interrupted_at": int(time.time()), "cleaned_tmp": cleaned})
+    _save_task(*MIGRATE_TASK, task)
+    logger.warning("上次备份迁移被中断: %s → %s（已完成 %s/%s），清理临时文件 %d 个",
+                   task.get("from"), task.get("to"), task.get("done", 0), task.get("total", 0), len(cleaned))
+    return task
+
+
+def dismiss_backup_migration():
+    """忽略（清除）已结束的迁移记录。返回 (ok, http_status, msg)；迁移进行中拒绝。"""
+    if _backup_migrate_running:
+        return False, 409, "备份迁移仍在进行中"
+    task = _load_task(*MIGRATE_TASK)
+    if not task:
+        return True, 200, "没有迁移记录"
+    if task.get("status") == "running":
+        mark_interrupted_backup_migration()
+    _delete_task(*MIGRATE_TASK)
+    logger.info("已清除备份迁移记录: %s → %s（状态 %s）", task.get("from"), task.get("to"), task.get("status"))
+    return True, 200, "已清除迁移记录"
 
 
 # btrfs receive 的 stderr 中可以容忍的行：
@@ -2867,7 +3134,7 @@ def _btrfs_receive_backup(backup_path, staging, total_size=0, on_read=None):
     on_read(bytes_read)：解压阶段按已读压缩字节回调（用于估算进度）
     """
     deadline = time.monotonic() + _restore_timeout(total_size)
-    with open(backup_path, "rb") as f_in, tempfile.TemporaryFile() as xz_err, \
+    with open_nofollow(backup_path, "rb") as f_in, tempfile.TemporaryFile() as xz_err, \
             tempfile.TemporaryFile() as recv_err:
         logger.info("btrfs 恢复: xz -dc %s | btrfs receive -E 0 %s", backup_path, staging)
         xz_proc = subprocess.Popen(["xz", "-dc"], stdin=f_in, stdout=subprocess.PIPE, stderr=xz_err)
@@ -3192,9 +3459,96 @@ def run_backup_restore_task(backup_path, name, task_mode="restore", net_params=N
 
 def validate_container_name(name):
     """校验容器名：仅允许字母数字开头，包含字母数字.-_"""
-    if not name or not re.match(r"^[a-zA-Z0-9][-a-zA-Z0-9_.]*$", name):
+    # fullmatch：re.match 的 $ 会放过结尾的 "\n"
+    if not isinstance(name, str) or not name or len(name) > 128 or \
+            not re.fullmatch(r"[a-zA-Z0-9][-a-zA-Z0-9_.]*", name):
         return False
     return True
+
+
+# ── 容器配置编辑的安全校验 ──────────────────────
+# 这些键改了就等于绕开容器隔离（宿主 root 执行命令、挂载任意宿主路径、关闭安全策略）；
+# 值与现有配置相同则放行（编辑器会把整份配置原样提交），只有新增/修改才校验。
+CONFIG_PROTECTED_KEYS = frozenset((
+    "lxc.rootfs.backend", "lxc.mount.auto",
+    "lxc.aa_profile", "lxc.apparmor.profile", "lxc.apparmor.allow_nesting", "lxc.apparmor.allow_incomplete",
+    "lxc.seccomp.profile", "lxc.seccomp",
+    "lxc.cap.drop", "lxc.cap.keep",
+    "lxc.autodev", "lxc.console", "lxc.console.path", "lxc.console.logfile",
+    "lxc.cgroup.devices.allow", "lxc.cgroup.devices.deny",
+    "lxc.cgroup2.devices.allow", "lxc.cgroup2.devices.deny",
+    "lxc.idmap", "lxc.id_map", "lxc.init.cmd", "lxc.execute.cmd", "lxc.log.file", "lxc.namespace.share.net",
+))
+CONFIG_KEY_RE = re.compile(r"lxc\.[A-Za-z0-9_.\-]+")
+LXC_CONFIG_INCLUDE_ROOT = "/usr/share/lxc/config"
+
+
+def _parse_config_values(lines):
+    """{键: [值, ...]}（忽略注释与空行，键值去首尾空白）"""
+    vals = {}
+    for line in lines or []:
+        s = line.strip()
+        if not s or s.startswith("#") or "=" not in s:
+            continue
+        k, v = s.split("=", 1)
+        vals.setdefault(k.strip(), []).append(v.strip())
+    return vals
+
+
+def _config_line_error(name, key, value, lxc_path):
+    """单条（新增/修改的）配置的安全规则。合格返回 None，否则返回原因"""
+    if key == "lxc.hook" or key.startswith("lxc.hook."):
+        return "lxc.hook.* 会在宿主上以 root 执行任意命令，不允许通过界面设置"
+    if key in ("lxc.mount.fstab", "lxc.mount"):
+        return "lxc.mount.fstab 引用宿主上的 fstab 文件，其中的挂载源无法校验，请改用 lxc.mount.entry"
+    if key == "lxc.mount.entry":
+        fields = value.split()
+        if len(fields) < 2:
+            return "lxc.mount.entry 格式应为「源路径 容器内路径 类型 选项」"
+        src = fields[0]
+        if not src.startswith("/"):
+            # proc/sysfs/tmpfs 等伪文件系统源不是宿主路径
+            if re.fullmatch(r"(?:proc|sysfs|tmpfs|devpts|mqueue|cgroup2?|none)", src):
+                return None
+            return f"挂载源 {src} 不是绝对路径（只允许 /volN/ 下的文件夹或 proc/sysfs/tmpfs 等伪文件系统）"
+        real = _resolve_host_path(src.replace("\\040", " "))
+        if not is_vol_data_path(real):
+            return f"挂载源 {src} 不在存储空间数据区（/vol1、/vol2 … 下的文件夹）内，不允许挂载宿主系统路径"
+        return None
+    if key == "lxc.rootfs.path":
+        m = re.fullmatch(r"(?:(dir|btrfs):)?(/.*)", value)
+        if not m:
+            return "lxc.rootfs.path 只能是 dir:<容器目录>/rootfs 形式的路径"
+        real = _resolve_host_path(m.group(2))
+        base = _resolve_host_path(os.path.join(lxc_path or LXC_PATH, name).replace("\\", "/"))
+        if not real or not base or not real.startswith(base.rstrip("/") + "/"):
+            return f"lxc.rootfs.path 必须位于该容器目录 {base} 内"
+        return None
+    if key == "lxc.include":
+        real = _resolve_host_path(value)
+        if not real or not real.startswith(LXC_CONFIG_INCLUDE_ROOT + "/"):
+            return f"lxc.include 只能引用 {LXC_CONFIG_INCLUDE_ROOT}/ 下的系统配置文件"
+        return None
+    if key in CONFIG_PROTECTED_KEYS:
+        return f"{key} 是安全敏感配置，不允许通过界面修改"
+    return None
+
+
+def check_config_updates(name, existing_lines, updates, lxc_path=None):
+    """校验 PUT /api/lxc/{name}/config 的 updates。返回 None 或错误说明（含是哪一行、为什么）。
+    与现有配置相同的键值直接放行，所以应用自己写的 config（rootfs/include/apparmor 等）可以原样保存。"""
+    existing = _parse_config_values(existing_lines)
+    for k, v in updates.items():
+        key, value = str(k).strip(), str(v).strip()
+        line = f"{key} = {value}"
+        if not CONFIG_KEY_RE.fullmatch(key):
+            return f"配置行「{line}」无效：键名必须是 lxc.xxx 形式"
+        if value in existing.get(key, []):
+            continue
+        err = _config_line_error(name, key, value, lxc_path)
+        if err:
+            return f"配置行「{line}」被拒绝：{err}"
+    return None
 
 
 def get_container_rootfs(name):
@@ -3679,10 +4033,94 @@ def start_lxc_upgrade():
     return True
 
 # ══════════════════════════════════════════════════
+# 管理员校验
+# ══════════════════════════════════════════════════
+# fnOS 统一网关转发请求时会附带 X-Trim-Userid / X-Trim-Isadmin / X-Trim-Username 等头。
+# 带 X-Trim-Isadmin 且不是管理员 → 403；不带该头的请求（root 在本机直连 socket，如 curl --unix-socket 调试）放行——
+# socket 权限为 0660 root:root，能连上的只有 root 与网关。
+
+ADMIN_ONLY_MSG = "仅管理员可使用 LXC 容器管理"
+TRIM_ISADMIN_TRUE = frozenset(("1", "true", "True", "yes"))
+_TRIM_HEADER_LOG_LIMIT = 3
+_trim_header_log_lock = threading.Lock()
+_trim_header_logged = 0
+
+
+def secure_socket_permissions(path):
+    """socket 固定为 0660 root:root：只有 root（含以 root 运行的统一网关）能连接这个以 root 运行的 API"""
+    if _is_root():
+        try:
+            os.chown(path, 0, 0)
+        except OSError as e:
+            logger.warning("设置 socket 属主失败 %s: %s", path, e)
+    os.chmod(path, 0o660)
+
+
+def is_api_path(path):
+    path = path or ""
+    gw_api = GATEWAY_PREFIX.rstrip("/") + "/api"
+    return any(path == p or path.startswith(p + "/") for p in ("/api", gw_api))
+
+
+def _trim_headers(headers):
+    """{小写头名: 值}，只取 X-Trim-* 头（兼容 aiohttp CIMultiDict 与普通 dict）"""
+    return {str(k).lower(): str(v) for k, v in headers.items() if str(k).lower().startswith("x-trim-")}
+
+
+def log_trim_headers_once(headers):
+    """启动后前 3 个带 X-Trim-* 头的请求：记录收到了哪些头名与 isadmin 的值（不记录其他头的值，避免泄露 token）"""
+    global _trim_header_logged
+    trim = _trim_headers(headers)
+    if not trim:
+        return False
+    with _trim_header_log_lock:
+        if _trim_header_logged >= _TRIM_HEADER_LOG_LIMIT:
+            return False
+        _trim_header_logged += 1
+        n = _trim_header_logged
+    logger.info("网关请求头检查 %d/%d: X-Trim 头=%s isadmin=%r", n, _TRIM_HEADER_LOG_LIMIT,
+                ",".join(sorted(trim)), trim.get("x-trim-isadmin"))
+    return True
+
+
+def trim_request_is_admin(headers):
+    """True：放行（无 X-Trim-Isadmin 头，或其值表示管理员）；False：网关标明的非管理员"""
+    trim = _trim_headers(headers)
+    if "x-trim-isadmin" not in trim:
+        return True
+    return trim["x-trim-isadmin"].strip() in TRIM_ISADMIN_TRUE
+
+
+def terminal_session_identity(headers):
+    """终端 WebSocket 建连身份：返回 (允许, uid)。uid 取 X-Trim-Userid（只允许数字/字母等短标识，
+    其他内容记为 "?"）；没有网关头（root 本机直连）记为 "local"。规则与 admin middleware 相同。"""
+    trim = _trim_headers(headers)
+    raw_uid = trim.get("x-trim-userid")
+    if raw_uid is None:
+        uid = "local" if "x-trim-isadmin" not in trim else "?"
+    else:
+        uid = raw_uid.strip() if re.fullmatch(r"[A-Za-z0-9_.@-]{1,64}", raw_uid.strip()) else "?"
+    return trim_request_is_admin(headers), uid
+
+
+def admin_guard_denies(path, headers):
+    """/api/* 请求（含 WebSocket 终端）的管理员校验：返回 True 表示应回 403"""
+    log_trim_headers_once(headers)
+    return is_api_path(path) and not trim_request_is_admin(headers)
+
+
+# ══════════════════════════════════════════════════
 # API Handlers
 # ══════════════════════════════════════════════════
 
 if HAS_AIOHTTP:
+
+    @web.middleware
+    async def admin_guard_middleware(request, handler):
+        if admin_guard_denies(request.path, request.headers):
+            logger.warning("拒绝非管理员请求: %s %s", request.method, request.path)
+            return web.json_response({"success": False, "error": ADMIN_ONLY_MSG}, status=403)
+        return await handler(request)
 
     # ── Static files ──
     def _index_response():
@@ -3702,15 +4140,17 @@ if HAS_AIOHTTP:
             return _index_response()
         # 防止路径穿越：normpath 后必须仍在 UI_DIR 内
         filepath = os.path.normpath(os.path.join(UI_DIR, filename))
+        ui_real = os.path.realpath(UI_DIR)
         if not filepath.startswith(os.path.normpath(UI_DIR) + os.sep):
             return web.json_response({"error": "禁止访问"}, status=403)
-        if os.path.isfile(filepath):
+        # realpath 再确认一次：防止 UI 目录里的符号链接指到外面
+        if os.path.isfile(filepath) and _is_within(os.path.realpath(filepath), ui_real):
             return web.FileResponse(filepath)
         # Try assets/
         filepath2 = os.path.normpath(os.path.join(UI_DIR, "assets", filename))
         if not filepath2.startswith(os.path.normpath(UI_DIR) + os.sep):
             return web.json_response({"error": "禁止访问"}, status=403)
-        if os.path.isfile(filepath2):
+        if os.path.isfile(filepath2) and _is_within(os.path.realpath(filepath2), ui_real):
             return web.FileResponse(filepath2)
         return _index_response()
 
@@ -4021,36 +4461,74 @@ if HAS_AIOHTTP:
                 logger.info("handle_config_update: macvlan link %s → %s",
                             requested_link, resolved_link)
 
-        # 安全关键配置键黑名单：禁止篡改 rootfs、挂载点、安全策略
-        _BLOCKED_CONFIG_KEYS = (
-            "lxc.rootfs.path", "lxc.rootfs.backend",
-            "lxc.mount.entry", "lxc.mount.auto",
-            "lxc.aa_profile", "lxc.apparmor.profile",
-            "lxc.seccomp.profile", "lxc.seccomp",
-            "lxc.hook.pre-start", "lxc.hook.post-stop",
-            "lxc.hook.start-host", "lxc.hook.clone",
-            "lxc.cap.drop", "lxc.cap.keep",
-            "lxc.autodev", "lxc.console",
-            "lxc.cgroup.devices.allow", "lxc.cgroup.devices.deny",
-        )
-        for blocked in _BLOCKED_CONFIG_KEYS:
-            if blocked in updates:
-                return web.json_response(
-                    {"success": False, "error": f"不允许修改安全敏感配置: {blocked}"},
-                    status=403
-                )
+        # 安全校验：hook / 任意宿主挂载 / rootfs 移出容器目录 / include 非系统配置 / 安全策略键，
+        # 只校验新增或修改的键值（编辑器会原样提交整份配置）
+        updates = {str(k).strip(): str(v).strip() for k, v in updates.items()}
+        cfg_err = check_config_updates(name, lines, updates, LXC_PATH)
+        if cfg_err:
+            logger.warning("拒绝容器 %s 的配置修改: %s", name, cfg_err)
+            return web.json_response({"success": False, "error": cfg_err}, status=400)
+        # 与现有值相同的键不改写：同一键有多行（如多条 lxc.environment / lxc.mount.entry）时，
+        # 原样提交不会把所有行都改成同一个值
+        existing_vals = _parse_config_values(lines)
+        updates = {k: v for k, v in updates.items() if v not in existing_vals.get(k, [])}
+        # removes：编辑器里被删掉的行，按「键 + 值」精确匹配删除（同一键多行时只删对应那一行）
+        removes = body.get("removes", [])
+        if not isinstance(removes, list):
+            return web.json_response({"success": False, "error": "removes 必须是数组"}, status=400)
+        remove_pairs = []
+        for item in removes:
+            if not isinstance(item, dict):
+                return web.json_response({"success": False, "error": "removes 项格式无效"}, status=400)
+            rk, rv = str(item.get("key", "")).strip(), str(item.get("value", "")).strip()
+            if not rk or any(ch in rk + rv for ch in ("\n", "\r", "\x00")):
+                return web.json_response({"success": False, "error": "removes 项格式无效"}, status=400)
+            if rk in updates:
+                continue  # 同键被修改：由 updates 改写，不再删除
+            if rk in ("lxc.rootfs.path", "lxc.uts.name"):
+                return web.json_response({"success": False, "error": f"不能删除 {rk}，容器依赖它启动"}, status=400)
+            if rv in existing_vals.get(rk, []):
+                remove_pairs.append((rk, rv))
+        # adds：新增的行（同一键允许多行，如多条 lxc.mount.entry），逐条走同样的安全校验
+        adds = body.get("adds", [])
+        if not isinstance(adds, list):
+            return web.json_response({"success": False, "error": "adds 必须是数组"}, status=400)
+        add_pairs = []
+        for item in adds:
+            if not isinstance(item, dict):
+                return web.json_response({"success": False, "error": "adds 项格式无效"}, status=400)
+            ak, av = str(item.get("key", "")).strip(), str(item.get("value", "")).strip()
+            if not ak or not av or any(ch in ak + av for ch in ("\n", "\r", "\x00")):
+                return web.json_response({"success": False, "error": "adds 项格式无效"}, status=400)
+            add_err = check_config_updates(name, lines, {ak: av}, LXC_PATH)
+            if add_err:
+                logger.warning("拒绝容器 %s 的配置修改: %s", name, add_err)
+                return web.json_response({"success": False, "error": add_err}, status=400)
+            add_pairs.append((ak, av))
+        if not updates and not remove_pairs and not add_pairs:
+            return web.json_response({"success": True, "message": "配置没有变化", "data": {"changed": False}})
+        new_lines = []
+        updated_keys = set(updates.keys())
 
         for line in lines:
             stripped = line.strip()
-            if "=" in stripped:
-                k = stripped.split("=", 1)[0].strip()
+            if "=" in stripped and not stripped.startswith("#"):
+                k, _, v = stripped.partition("=")
+                k, v = k.strip(), v.strip()
                 if k in updates:
                     new_lines.append(f"{k} = {updates[k]}\n")
                     updated_keys.discard(k)
                     continue
+                if (k, v) in remove_pairs:
+                    remove_pairs.remove((k, v))
+                    continue
             new_lines.append(line)
+        if new_lines and not new_lines[-1].endswith("\n"):
+            new_lines[-1] += "\n"   # 原文件末行没有换行时，避免追加的行粘到上一行
         for k in updated_keys:
             new_lines.append(f"{k} = {updates[k]}\n")
+        for k, v in add_pairs:
+            new_lines.append(f"{k} = {v}\n")
         try:
             with open(config_path, "w") as f:
                 f.writelines(new_lines)
@@ -4293,7 +4771,7 @@ if HAS_AIOHTTP:
             user_snap = ""
 
         snap_ts = time.strftime("%y%m%d-%H%M%S")
-        snap_suffix = user_snap if user_snap and re.match(r'^[a-zA-Z0-9_.-]+$', user_snap) else snap_ts
+        snap_suffix = user_snap if user_snap and _valid_snap(user_snap) else snap_ts
         snap_full_name = f"{name}-{snap_suffix}"  # ZFS snap: dataset@snap_suffix
 
         # 托管容器：创建子卷快照
@@ -4313,7 +4791,7 @@ if HAS_AIOHTTP:
         if not validate_container_name(name):
             return web.json_response({"success": False, "error": "容器名称格式无效"}, status=400)
         snap = request.match_info["snap"]
-        if not re.match(r'^[a-zA-Z0-9_.-]+$', snap):
+        if not _valid_snap(snap):
             return web.json_response({"success": False, "error": "快照名称格式无效"}, status=400)
 
         # 托管容器：销毁子卷快照
@@ -4333,6 +4811,13 @@ if HAS_AIOHTTP:
         name = request.match_info["name"]
         if not validate_container_name(name):
             return web.json_response({"success": False, "error": "容器名称格式无效"}, status=400)
+        # 建连时再校验一次管理员（不依赖 middleware 是否挂上），并把网关 UID 绑定到本会话：
+        # 身份只取自握手请求头，会话内的消息只当作终端输入/尺寸，不接受任何身份字段
+        ok, term_uid = terminal_session_identity(request.headers)
+        if not ok:
+            logger.warning("拒绝非管理员终端连接: 容器=%s uid=%s", name, term_uid)
+            return web.json_response({"success": False, "error": ADMIN_ONLY_MSG}, status=403)
+        logger.info("终端会话建立: 容器=%s uid=%s", name, term_uid)
         ws = web.WebSocketResponse()
         await ws.prepare(request)
 
@@ -4489,6 +4974,7 @@ if HAS_AIOHTTP:
                 try:
                     os.close(master_fd)
                 except: pass
+                logger.info("终端会话结束: 容器=%s uid=%s", name, term_uid)
 
         return ws
 
@@ -4497,7 +4983,7 @@ if HAS_AIOHTTP:
         if not validate_container_name(name):
             return web.json_response({"success": False, "error": "容器名称格式无效"}, status=400)
         snap = request.match_info["snap"]
-        if not re.match(r'^[a-zA-Z0-9_.-]+$', snap):
+        if not _valid_snap(snap):
             return web.json_response({"success": False, "error": "快照名称格式无效"}, status=400)
 
         # 托管容器：子卷回滚
@@ -4700,7 +5186,7 @@ if HAS_AIOHTTP:
             return web.json_response({"success": False, "error": "容器名称格式无效"}, status=400)
         if not validate_container_name(source):
             return web.json_response({"success": False, "error": "源容器名称格式无效"}, status=400)
-        if not re.match(r'^[a-zA-Z0-9_.-]+$', snapshot):
+        if not _valid_snap(snapshot):
             return web.json_response({"success": False, "error": "快照名称格式无效"}, status=400)
 
         if not ZFS_POOL or not ZFS_BASE_DATASET:
@@ -4764,12 +5250,14 @@ if HAS_AIOHTTP:
         parsed = parse_backup_filename(backup_name)
         if not parsed:
             return web.json_response({"success": False, "error": "备份文件名格式无效"}, status=400)
-        # backup_path 使用文件名中的原始容器名定位文件（路径穿越已由正则校验防范）
-        backup_path = os.path.join(settings["backup_path"], parsed["container"], backup_name)
+        # backup_path 使用文件名中的原始容器名定位文件（容器名已校验；再 realpath 确认在备份目录内、是普通文件）
+        backup_path, st_code, err = safe_file_under(settings["backup_path"], parsed["container"], backup_name)
         ext = parsed.get("ext")  # "tar" 或 "zfs"
 
-        if not os.path.isfile(backup_path):
-            return web.json_response({"success": False, "error": f"备份文件未找到: {backup_path}"}, status=404)
+        if not backup_path:
+            if st_code == 404:
+                err = f"备份文件未找到: {os.path.join(settings['backup_path'], parsed['container'], backup_name)}"
+            return web.json_response({"success": False, "error": err}, status=st_code)
 
         # 检查目标容器是否已存在
         target_dir = os.path.join(LXC_PATH, name)
@@ -5001,28 +5489,13 @@ if HAS_AIOHTTP:
             body = await request.json()
         except:
             return web.json_response({"success": False, "error": "无效请求"}, status=400)
-        tar_url = body.get("url", "")
+        if not isinstance(body, dict):
+            return web.json_response({"success": False, "error": "无效请求"}, status=400)
         tar_file = body.get("file", "")
-        if not tar_url or not tar_file:
-            return web.json_response({"success": False, "error": "缺少 url 或 file"}, status=400)
-        # tar_file 必须为纯文件名，禁止路径分隔符防止写入越界
-        if "/" in tar_file or "\\" in tar_file or ".." in tar_file:
-            return web.json_response({"success": False, "error": "文件名包含非法字符"}, status=400)
-        if not re.match(r'^[a-zA-Z0-9_.-]+$', tar_file):
-            return web.json_response({"success": False, "error": "文件名格式无效"}, status=400)
-        # URL 白名单校验：只允许 https:// 和指定域名，防止 SSRF
-        import urllib.parse as _urlparse
-        try:
-            parsed = _urlparse.urlparse(tar_url)
-            if parsed.scheme not in ("http", "https"):
-                return web.json_response({"success": False, "error": "只支持 HTTP/HTTPS URL"}, status=400)
-            # 允许的下载域名：Proxmox 清华镜像 + LXC 官方 + 清华镜像
-            mirror_host = _urlparse.urlparse(PROXMOX_MIRROR).hostname
-            allowed_hosts = (mirror_host, "images.linuxcontainers.org", "mirrors.tuna.tsinghua.edu.cn")
-            if parsed.hostname not in allowed_hosts:
-                return web.json_response({"success": False, "error": "不允许从该域名下载"}, status=400)
-        except Exception:
-            return web.json_response({"success": False, "error": "无效的 URL 格式"}, status=400)
+        # 下载地址只由镜像源 + 校验过的文件名拼出；客户端传来的 url 只用于核对，不直接使用（防 SSRF）
+        tar_url, url_err = proxmox_template_url(tar_file, body.get("url"))
+        if url_err:
+            return web.json_response({"success": False, "error": url_err}, status=400)
 
         loop = asyncio.get_event_loop()
 
@@ -5030,16 +5503,30 @@ if HAS_AIOHTTP:
             import urllib.request, hashlib
             settings = load_settings()
             cache_dir = settings.get("cache_dir", TEMPLATE_CACHE_DIR)
-            os.makedirs(cache_dir, exist_ok=True)
-            dest = os.path.join(cache_dir, tar_file)
+            # 只有默认 <lxc_path>/template 自动创建；自定义模板路径必须已存在且可写
+            if is_default_cache_dir(cache_dir, settings.get("lxc_path")):
+                os.makedirs(cache_dir, exist_ok=True)
+            else:
+                err = check_existing_cache_dir(cache_dir)
+                if err:
+                    return {"ok": False, "msg": err}
+            dest, _st, err = safe_file_under(cache_dir, tar_file, must_exist=False, pattern=TEMPLATE_FILENAME_RE)
+            if not dest:
+                return {"ok": False, "msg": err}
             if os.path.isfile(dest):
                 return {"ok": True, "msg": "已存在", "path": dest}
             logger.info("下载模板: %s", tar_url)
             tmp = dest + ".download"
             try:
+                # 临时文件若是残留的符号链接，先删掉（unlink 不跟随链接），再 O_EXCL|O_NOFOLLOW 新建
+                if os.path.islink(tmp):
+                    os.unlink(tmp)
+                elif os.path.isfile(tmp):
+                    os.unlink(tmp)
+                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW | getattr(os, "O_BINARY", 0), 0o644)
                 # urlretrieve 没有超时参数：镜像源半路卡住时这个 executor 线程会永久挂起。
                 # timeout 作用于每次 socket 读写（不是总时长），大文件也不受影响。
-                with urllib.request.urlopen(tar_url, timeout=60) as resp, open(tmp, "wb") as out:
+                with os.fdopen(fd, "wb") as out, urllib.request.urlopen(tar_url, timeout=60) as resp:
                     shutil.copyfileobj(resp, out, 1024 * 1024)
                 os.rename(tmp, dest)
                 size = os.path.getsize(dest)
@@ -5068,9 +5555,10 @@ if HAS_AIOHTTP:
                 return []
             items = []
             for f in os.listdir(cache_dir):
-                if f.endswith((".tar.xz", ".tar.gz", ".tar.zst")):
+                if TEMPLATE_FILENAME_RE.fullmatch(f) and ".." not in f:
                     fpath = os.path.join(cache_dir, f)
-                    if os.path.isfile(fpath):
+                    # lstat：只列普通文件，符号链接不列（创建时也会拒绝）
+                    if os.path.isfile(fpath) and not os.path.islink(fpath):
                         # 从文件名推导基本信息
                         base = f.replace(".tar.xz", "").replace(".tar.gz", "").replace(".tar.zst", "")
                         parts = base.split("-")
@@ -5100,16 +5588,17 @@ if HAS_AIOHTTP:
 
         if not name or not template_file:
             return web.json_response({"success": False, "error": "缺少容器名称或模板文件"}, status=400)
-        if not re.match(r"^[a-zA-Z0-9][-a-zA-Z0-9_]*$", name):
+        if not validate_container_name(name) or not re.fullmatch(r"[a-zA-Z0-9][-a-zA-Z0-9_]*", name):
             return web.json_response({"success": False, "error": "容器名称格式无效"}, status=400)
-        # 路径遍历防护：仅允许纯文件名（无路径分隔符、..、~）
-        if "/" in template_file or ".." in template_file or "~" in template_file:
-            return web.json_response({"success": False, "error": "模板文件名包含非法字符"}, status=400)
-
         settings = load_settings()
         cache_dir = settings.get("cache_dir", TEMPLATE_CACHE_DIR)
         lxc_path_val = settings.get("lxc_path", LXC_PATH)
-        template_path = os.path.join(cache_dir, template_file)
+        # 路径遍历防护：严格文件名正则 + realpath 仍在模板目录内 + 必须是普通文件（拒绝符号链接）
+        template_path, st_code, err = safe_file_under(cache_dir, template_file, pattern=TEMPLATE_FILENAME_RE)
+        if not template_path:
+            if st_code == 404:
+                err = f"模板文件不存在: {os.path.join(cache_dir, template_file)}"
+            return web.json_response({"success": False, "error": err}, status=st_code)
 
         loop = asyncio.get_event_loop()
 
@@ -5445,15 +5934,15 @@ if HAS_AIOHTTP:
         if parsed.get("container") and parsed["container"] != name:
             return web.json_response({"success": False, "error": "备份文件与容器不匹配"}, status=403)
         settings = load_settings()
-        backup_dir = os.path.join(settings["backup_path"], name)
-        filepath = os.path.join(backup_dir, backup_file)
-        if os.path.isfile(filepath):
-            try:
-                os.unlink(filepath)
-            except Exception as e:
-                return web.json_response({"success": False, "error": f"删除备份失败: {e}"}, status=500)
-            return web.json_response({"success": True, "message": f"备份 {backup_file} 已删除"})
-        return web.json_response({"success": False, "error": "备份文件未找到"}, status=404)
+        filepath, st_code, err = safe_file_under(settings["backup_path"], name, backup_file)
+        if not filepath:
+            return web.json_response({"success": False, "error": "备份文件未找到" if st_code == 404 else err},
+                                     status=st_code)
+        try:
+            os.unlink(filepath)
+        except Exception as e:
+            return web.json_response({"success": False, "error": f"删除备份失败: {e}"}, status=500)
+        return web.json_response({"success": True, "message": f"备份 {backup_file} 已删除"})
 
     async def handle_restore_backup(request):
         """POST /api/lxc/{name}/backup/{file}/restore — 从备份恢复（后台异步，返回 202 后开始轮询）"""
@@ -5483,9 +5972,11 @@ if HAS_AIOHTTP:
         if ext != "zfs":
             return web.json_response({"success": False, "error": f"仅支持 .zfs.xz 备份格式，收到: .{ext}"}, status=400)
 
-        backup_path = os.path.join(settings["backup_path"], name, backup_file)
-        if not os.path.isfile(backup_path):
-            return web.json_response({"success": False, "error": f"备份文件未找到: {backup_path}"}, status=404)
+        backup_path, st_code, err = safe_file_under(settings["backup_path"], name, backup_file)
+        if not backup_path:
+            if st_code == 404:
+                err = f"备份文件未找到: {os.path.join(settings['backup_path'], name, backup_file)}"
+            return web.json_response({"success": False, "error": err}, status=st_code)
 
         # 检查是否有进行中的恢复任务 —— 必须在销毁原容器之前判断（原来放在后面：先把原容器删了才报 409）；
         # 已结束（done/error）的任务文件会保留 30 分钟，不应阻止再次恢复
@@ -5575,18 +6066,15 @@ if HAS_AIOHTTP:
             return web.json_response({"success": True, "data": []})
         result = []
         try:
-            for container in os.listdir(backup_base):
-                container_dir = os.path.join(backup_base, container)
-                if not os.path.isdir(container_dir):
-                    continue
-                for f in glob.glob(os.path.join(container_dir, "*.zfs.xz")):
-                    st = os.stat(f)
-                    result.append({
-                        "filename": os.path.basename(f),
-                        "container": container,
-                        "size": st.st_size,
-                        "created_at": datetime.datetime.fromtimestamp(st.st_mtime).isoformat(),
-                    })
+            # 只列 <备份路径>/<合法容器名>/<合法备份文件名> 的普通文件（跳过符号链接）
+            for container, fn, fp, size in iter_backup_files(backup_base):
+                st = os.lstat(fp)
+                result.append({
+                    "filename": fn,
+                    "container": container,
+                    "size": size,
+                    "created_at": datetime.datetime.fromtimestamp(st.st_mtime).isoformat(),
+                })
         except Exception as e:
             logger.warning("扫描备份目录失败: %s", e)
         # 按时间降序（最新的在前面）
@@ -5619,6 +6107,13 @@ if HAS_AIOHTTP:
     async def handle_backups_migrate_progress(request):
         """GET /api/backups/migrate/progress — 读迁移任务文件"""
         return web.json_response({"success": True, "data": await async_call(backup_migration_progress)})
+
+    async def handle_backups_migrate_dismiss(request):
+        """DELETE /api/backups/migrate — 忽略（清除）已结束/被中断的迁移记录，不动任何备份文件"""
+        ok, status, msg = await async_call(dismiss_backup_migration)
+        if not ok:
+            return web.json_response({"success": False, "error": msg}, status=status)
+        return web.json_response({"success": True, "message": msg})
 
     async def handle_get_settings(request):
         return web.json_response({"success": True, "data": load_settings()})
@@ -5684,6 +6179,18 @@ if HAS_AIOHTTP:
                                       body.get("lxc_path", s.get("lxc_path")))
         if backup_err:
             return web.json_response({"success": False, "error": backup_err}, status=400)
+        # 本地模板路径同一套规则：默认 <lxc_path>/template 自动创建，自定义必须已存在且可写
+        cache_err = await async_call(validate_cache_dir_setting,
+                                     body.get("cache_dir", s.get("cache_dir")),
+                                     body.get("lxc_path", s.get("lxc_path")))
+        if cache_err:
+            return web.json_response({"success": False, "error": cache_err}, status=400)
+        # 镜像源只允许 http/https（拒绝 file:// 等，避免让 lxc-download 读宿主文件或走其他协议）
+        if "lxc_mirror" in body:
+            body["lxc_mirror"] = str(body["lxc_mirror"]).strip()
+            mirror_err = validate_mirror_url(body["lxc_mirror"])
+            if mirror_err:
+                return web.json_response({"success": False, "error": mirror_err}, status=400)
         if "backup_path" in body and backup_migration_running() and \
                 os.path.normpath(body["backup_path"]) != os.path.normpath(s.get("backup_path", "")):
             return web.json_response({"success": False, "error": "正在迁移备份文件，迁移完成前不能修改备份路径"}, status=409)
@@ -5879,6 +6386,7 @@ if HAS_AIOHTTP:
             ("GET", "/api/backups", handle_list_all_backups),
             ("GET", "/api/backups/summary", handle_backups_summary),
             ("POST", "/api/backups/migrate", handle_backups_migrate),
+            ("DELETE", "/api/backups/migrate", handle_backups_migrate_dismiss),
             ("GET", "/api/backups/migrate/progress", handle_backups_migrate_progress),
             ("GET", "/api/first-run", handle_first_run),
             ("GET", "/api/settings", handle_get_settings),
@@ -5928,9 +6436,13 @@ def main():
         mark_interrupted_container_tasks()
     except Exception as e:
         logger.warning("检查未完成的恢复任务失败: %s", e)
+    try:
+        mark_interrupted_backup_migration()
+    except Exception as e:
+        logger.warning("检查未完成的备份迁移失败: %s", e)
 
     if HAS_AIOHTTP:
-        server_app = web.Application()
+        server_app = web.Application(middlewares=[admin_guard_middleware])
         setup_routes(server_app)
 
         if os.path.exists(SOCKET_PATH):
@@ -5943,8 +6455,13 @@ def main():
         loop.run_until_complete(runner.setup())
 
         site = web.UnixSite(runner, SOCKET_PATH)
-        loop.run_until_complete(site.start())
-        os.chmod(SOCKET_PATH, 0o660)
+        # bind 期间收紧 umask，socket 一创建就不是全局可连；随后固定为 0660 root:root
+        old_umask = os.umask(0o117)
+        try:
+            loop.run_until_complete(site.start())
+        finally:
+            os.umask(old_umask)
+        secure_socket_permissions(SOCKET_PATH)
 
         logger.info("FnLxc v2 后端就绪 (aiohttp, socket: %s)", SOCKET_PATH)
         loop.run_forever()
@@ -5956,6 +6473,11 @@ def main():
             response_data = b'{"error":"not found"}'
             status = "404 Not Found"
             headers = [("Content-Type", "application/json")]
+            # 与 aiohttp 路径相同的管理员校验（WSGI 把请求头放在 HTTP_* 键里）
+            req_headers = {k[5:].replace("_", "-"): v for k, v in environ.items() if k.startswith("HTTP_")}
+            if admin_guard_denies(path, req_headers):
+                start_response("403 Forbidden", headers)
+                return [json.dumps({"success": False, "error": ADMIN_ONLY_MSG}, ensure_ascii=False).encode()]
 
             if path in ("/", GATEWAY_PREFIX, GATEWAY_PREFIX + "/"):
                 ui_idx = os.path.join(UI_DIR, "index.html")
@@ -6026,9 +6548,13 @@ def main():
         import socket as sock_mod
         server = ThreadedWSGIServer(SOCKET_PATH, make_server("", 0, wsgi_app).RequestHandlerClass, bind_and_activate=False)
         server.socket = sock_mod.socket(sock_mod.AF_UNIX, sock_mod.SOCK_STREAM)
-        server.server_bind()
+        old_umask = os.umask(0o117)
+        try:
+            server.server_bind()
+        finally:
+            os.umask(old_umask)
         server.server_activate()
-        os.chmod(SOCKET_PATH, 0o660)
+        secure_socket_permissions(SOCKET_PATH)
         logger.info("FnLxc v2 后端就绪 (stdlib, socket: %s)", SOCKET_PATH)
         server.serve_forever()
 

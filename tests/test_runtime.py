@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+import json
 import os
 from pathlib import Path
 import shutil
@@ -730,6 +731,10 @@ class BackupPathSettingTests(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.root = Path(self._tmp.name)
         self.lxc = self.root / "vol1" / "1000" / "lxc"
+        # 临时目录不在 /volN 下：位置规则单独在 StorageLocationTests 里测
+        p = patch.object(fnlxc, "storage_location_error", return_value=None)
+        p.start()
+        self.addCleanup(p.stop)
 
     def test_default_path_is_accepted_without_existing(self):
         self.assertIsNone(fnlxc.validate_backup_path_setting(str(self.lxc / "bak"), str(self.lxc)))
@@ -908,9 +913,445 @@ class BackupMigrationTests(unittest.TestCase):
         self.assertEqual((task["status"], task["moved"], task["total"], task["running"]), ("done", 1, 1, False))
         self.assertFalse(fnlxc.backup_migration_running())
 
-    def test_interrupted_migration_reports_error(self):
+    def test_interrupted_migration_reports_interrupted(self):
         fnlxc._save_task("migrate", "backups", {"status": "running", "total": 3})
-        self.assertEqual(fnlxc.backup_migration_progress()["status"], "error")
+        with patch.object(fnlxc, "load_settings", return_value={"backup_path": str(self.dst)}):
+            self.assertEqual(fnlxc.backup_migration_progress()["status"], "interrupted")
+
+    def _interrupted_record(self, done=1):
+        fnlxc._save_task("migrate", "backups", {
+            "status": "running", "from": str(self.src), "to": str(self.dst), "started_at": 1,
+            "total": 3, "done": done, "moved": done, "skipped": [], "failed": [], "current": "web/x"})
+
+    def test_startup_marks_interrupted_and_cleans_tmp_precisely(self):
+        good = write_backup(self.src, "web")
+        tmp_ok = write_backup(self.dst, "web", good.name + ".tmp", b"partial")
+        keep = [
+            write_backup(self.dst, "web", "notes.txt.tmp"),                         # 非备份名
+            write_backup(self.dst, "web", "01.02.03_2026-11-30_db.zfs.xz.tmp"),     # 容器名不符
+            write_backup(self.dst, "web", good.name),                               # 正式文件
+            write_backup(self.dst, "-bad", "01.02.03_2026-11-30_-bad.zfs.xz.tmp"),  # 非法容器目录
+        ]
+        (self.dst / "top.zfs.xz.tmp").write_bytes(b"z")                             # 不在容器子目录
+        (self.dst / "web" / "02.00.00_2026-11-30_web.zfs.xz.tmp").mkdir()           # 目录不删
+        self._interrupted_record()
+        task = fnlxc.mark_interrupted_backup_migration()
+        self.assertEqual(task["status"], "interrupted")
+        self.assertEqual((task["from"], task["to"], task["done"], task["total"]), (str(self.src), str(self.dst), 1, 3))
+        self.assertEqual(task["cleaned_tmp"], [f"web/{tmp_ok.name}"])
+        self.assertFalse(tmp_ok.exists())
+        for p in keep:
+            self.assertTrue(p.exists(), p)
+        self.assertTrue((self.dst / "top.zfs.xz.tmp").exists())
+        self.assertTrue((self.dst / "web" / "02.00.00_2026-11-30_web.zfs.xz.tmp").is_dir())
+        self.assertEqual(fnlxc._load_task("migrate", "backups")["status"], "interrupted")
+        self.assertIsNone(fnlxc.mark_interrupted_backup_migration())     # 只处理一次
+        with patch.object(fnlxc, "load_settings", return_value={"backup_path": str(self.dst)}):
+            prog = fnlxc.backup_migration_progress()
+        self.assertEqual((prog["status"], prog["remaining"], prog["current_backup_path"]), ("interrupted", 1, str(self.dst)))
+
+    def test_resume_deletes_source_when_target_is_complete_copy(self):
+        a = write_backup(self.src, "web", data=b"a" * 20)
+        b = write_backup(self.src, "db", data=b"b" * 5)
+        t = write_backup(self.dst, "web", a.name, b"a" * 20)       # 上次已复制完、未删源
+        os.utime(t, (a.stat().st_atime, a.stat().st_mtime))
+        self._interrupted_record()
+        fnlxc.mark_interrupted_backup_migration()
+        ok, status, _ = fnlxc.start_backup_migration(str(self.src), str(self.dst), str(self.dst), run_async=False)
+        self.assertEqual((ok, status), (True, 202))
+        task = fnlxc._load_task("migrate", "backups")
+        self.assertEqual((task["status"], task["resumed"], task["moved"], task["skipped"]), ("done", True, 2, []))
+        self.assertFalse(a.exists())
+        self.assertFalse(b.exists())
+        self.assertTrue((self.dst / "db" / b.name).exists())
+
+    def test_non_resume_keeps_skipping_existing_target(self):
+        a = write_backup(self.src, "web", data=b"a" * 20)
+        t = write_backup(self.dst, "web", a.name, b"a" * 20)
+        os.utime(t, (a.stat().st_atime, a.stat().st_mtime))
+        r = fnlxc.migrate_backups(str(self.src), str(self.dst))
+        self.assertEqual((r["moved"], len(r["skipped"])), (0, 1))
+        self.assertTrue(a.exists())
+        # 续传时大小不同也不删源
+        t.write_bytes(b"different")
+        r = fnlxc.migrate_backups(str(self.src), str(self.dst), resume=True)
+        self.assertEqual((r["moved"], len(r["skipped"])), (0, 1))
+        self.assertTrue(a.exists())
+
+    def test_dismiss_clears_record(self):
+        self._interrupted_record()
+        fnlxc.mark_interrupted_backup_migration()
+        with patch.object(fnlxc, "_backup_migrate_running", True):
+            self.assertEqual(fnlxc.dismiss_backup_migration()[1], 409)
+        self.assertEqual(fnlxc.dismiss_backup_migration()[:2], (True, 200))
+        self.assertIsNone(fnlxc._load_task("migrate", "backups"))
+        self.assertEqual(fnlxc.backup_migration_progress()["status"], "idle")
+
+
+class CacheDirSettingTests(unittest.TestCase):
+    """本地模板路径与备份路径同一套规则"""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.lxc = self.root / "vol1" / "1000" / "lxc"
+        p = patch.object(fnlxc, "storage_location_error", return_value=None)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_rules(self):
+        self.assertIsNone(fnlxc.validate_cache_dir_setting(str(self.lxc / "template"), str(self.lxc)))
+        self.assertIsNone(fnlxc.validate_cache_dir_setting(str(self.lxc / "template") + os.sep, str(self.lxc)))
+        missing = self.root / "vol2" / "tpl"
+        self.assertIn("本地模板路径不存在", fnlxc.validate_cache_dir_setting(str(missing), str(self.lxc)))
+        self.assertFalse(missing.exists())
+        afile = self.root / "afile"
+        afile.write_text("x")
+        self.assertIn("不是文件夹", fnlxc.validate_cache_dir_setting(str(afile), str(self.lxc)))
+        missing.mkdir(parents=True)
+        self.assertIsNone(fnlxc.validate_cache_dir_setting(str(missing), str(self.lxc)))
+        with patch.object(fnlxc.os, "access", return_value=False):
+            self.assertIn("不可写", fnlxc.validate_cache_dir_setting(str(missing), str(self.lxc)))
+
+    def _ensure(self, cache):
+        stubs = {"pwd": ModuleType("pwd"), "grp": ModuleType("grp")}
+        stubs["pwd"].getpwnam = lambda n: SimpleNamespace(pw_uid=1000)
+        stubs["grp"].getgrnam = lambda n: SimpleNamespace(gr_gid=100)
+        chowned = []
+        with patch.dict(sys.modules, stubs), patch.object(fnlxc, "fs_type_of", return_value=""), \
+                patch.object(fnlxc.subprocess, "run") as run, \
+                patch.object(fnlxc.os, "chown", side_effect=lambda p, u, g: chowned.append(os.path.normpath(p)), create=True):
+            fnlxc.ensure_storage(pool="vol1", lxc_path=str(self.lxc), backup_path=str(self.lxc / "bak"),
+                                 cache_dir=str(cache))
+        acl = [os.path.normpath(c.args[0][-1]) for c in run.call_args_list if c.args and c.args[0][0] == "setfacl"]
+        return chowned, acl
+
+    def test_default_created_custom_untouched(self):
+        default = self.lxc / "template"
+        chowned, acl = self._ensure(default)
+        self.assertTrue(default.is_dir())
+        self.assertIn(os.path.normpath(default), chowned)
+        self.assertIn(os.path.normpath(default), acl)
+        custom = self.root / "vol2" / "模板"
+        custom.mkdir(parents=True)
+        chowned, acl = self._ensure(custom)
+        self.assertNotIn(os.path.normpath(custom), chowned)
+        self.assertNotIn(os.path.normpath(custom), acl)
+        missing = self.root / "vol2" / "missing"
+        self._ensure(missing)
+        self.assertFalse(missing.exists())
+
+
+class StorageLocationTests(unittest.TestCase):
+    """自定义备份/模板路径必须位于 /volN/ 数据区（字符串规则，Windows 上不做 realpath）"""
+
+    def test_location_rules(self):
+        lxc = "/vol1/1000/lxc"
+        err = lambda p: fnlxc.storage_location_error(p, lxc, "备份路径")
+        for ok in ("/vol2/1000/备份", "/vol1/1000/bak2", "/vol10/share/x", "/vol1/1000/lxc/bak", "/vol2//a/./b/"):
+            self.assertIsNone(err(ok), ok)
+        for bad, why in (("/vol1", "根目录"), ("/vol1/", "根目录"), ("/vol1/@appdata/x", "系统目录"),
+                         ("/vol2/@appcenter/lxcmanager", "系统目录"), ("/vol1/@apphome", "系统目录"),
+                         ("/var/apps/lxcmanager/x", "/var/apps"), ("/tmp/x", "存储空间"), ("/etc", "存储空间"),
+                         ("/vol1/../etc", "存储空间"), ("relative/x", "绝对路径"), ("/volx/a", "存储空间"),
+                         ("/vol1/1000/lxc", "LXC 容器路径相同")):
+            self.assertIn(why, err(bad) or "", bad)
+
+    def test_inside_container_dir_is_rejected(self):
+        # 容器目录的判定（config / rootfs 是否存在）单独打桩，路径解析保持真实
+        with patch.object(fnlxc, "_resolve_host_path", side_effect=lambda p: __import__("posixpath").normpath(p) if str(p).startswith("/") else None), \
+                patch.object(fnlxc, "_looks_like_container_dir", side_effect=lambda d: os.path.basename(d) == "homelab"):
+            e = fnlxc.storage_location_error("/vol1/1000/lxc/homelab/bak", "/vol1/1000/lxc", "备份路径")
+            self.assertIn("容器 homelab", e)
+            self.assertIn("容器 .restore-x", fnlxc.storage_location_error("/vol1/1000/lxc/.restore-x/a", "/vol1/1000/lxc", "备份路径"))
+            self.assertIsNone(fnlxc.storage_location_error("/vol1/1000/lxc/template", "/vol1/1000/lxc", "备份路径"))
+
+class SafePathTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name) / "bak"
+        self.root.mkdir()
+
+    def test_safe_file_under(self):
+        f = write_backup(self.root, "web")
+        path, code, err = fnlxc.safe_file_under(str(self.root), "web", f.name)
+        self.assertEqual((path, code, err), (str(f), 200, None))
+        for parts in (("..", f.name), ("web", "../x"), ("web", "a/b"), ("web", ""), ("web", ".hidden"),
+                      ("web", "a\nb"), ("web", None)):
+            self.assertEqual(fnlxc.safe_file_under(str(self.root), *parts)[1], 400, parts)
+        self.assertEqual(fnlxc.safe_file_under(str(self.root), "web", "01.02.03_2026-11-30_web2.zfs.xz")[1], 404)
+        (self.root / "web" / "adir").mkdir()
+        self.assertEqual(fnlxc.safe_file_under(str(self.root), "web", "adir")[1], 400)
+        self.assertEqual(fnlxc.safe_file_under(str(self.root), "web", "new.tar.xz", must_exist=False)[1], 200)
+        self.assertEqual(fnlxc.safe_file_under(str(self.root), "x.tar.xz", pattern=fnlxc.TEMPLATE_FILENAME_RE)[1], 404)
+        self.assertEqual(fnlxc.safe_file_under(str(self.root), "x.txt", pattern=fnlxc.TEMPLATE_FILENAME_RE)[1], 400)
+
+    def test_symlink_escape_rejected(self):
+        outside = Path(self._tmp.name) / "outside"
+        outside.mkdir()
+        (outside / "01.02.03_2026-11-30_web.zfs.xz").write_bytes(b"secret")
+        try:
+            os.symlink(outside, self.root / "web", target_is_directory=True)
+            os.symlink(outside / "01.02.03_2026-11-30_web.zfs.xz", self.root / "link.tar.xz")
+        except (OSError, NotImplementedError):
+            self.skipTest("当前环境不能创建符号链接")
+        self.assertEqual(fnlxc.safe_file_under(str(self.root), "web", "01.02.03_2026-11-30_web.zfs.xz")[1], 400)
+        self.assertEqual(fnlxc.safe_file_under(str(self.root), "link.tar.xz", pattern=fnlxc.TEMPLATE_FILENAME_RE)[1], 400)
+
+    def test_backup_filename_and_names(self):
+        self.assertIsNotNone(fnlxc.parse_backup_filename("01.02.03_2026-11-30_web.zfs.xz"))
+        for bad in ("01_2026_../../etc/x.zfs.xz", "01_2026_a/b.zfs.xz", "01.02.03_2026-11-30_web.zfs.xz\n",
+                    "01.02.03_2026-11-30_-x.zfs.xz", "x_web.zfs.xz"):
+            self.assertIsNone(fnlxc.parse_backup_filename(bad), bad)
+        self.assertFalse(fnlxc.validate_container_name("web\n"))
+        self.assertFalse(fnlxc.validate_container_name("../x"))
+        self.assertTrue(fnlxc.validate_container_name("homelab"))
+        self.assertTrue(fnlxc._valid_snap("snap_2026.11"))
+        for bad in ("..", ".", "a..b", "a/b", "snap\n", ""):
+            self.assertFalse(fnlxc._valid_snap(bad), bad)
+
+    def test_template_url_and_mirror(self):
+        url, err = fnlxc.proxmox_template_url("debian-12-standard_12.7-1_amd64.tar.zst")
+        self.assertEqual((url, err), (fnlxc.PROXMOX_MIRROR + "debian-12-standard_12.7-1_amd64.tar.zst", None))
+        self.assertIsNotNone(fnlxc.proxmox_template_url("debian.tar.zst", fnlxc.PROXMOX_MIRROR + "debian.tar.zst")[0])
+        for f, u in (("../x.tar.zst", None), ("a/b.tar.zst", None), ("x.sh", None),
+                     ("debian.tar.zst", "http://evil.example/debian.tar.zst"),
+                     ("debian.tar.zst", "file:///etc/shadow")):
+            self.assertIsNotNone(fnlxc.proxmox_template_url(f, u)[1], (f, u))
+        for ok in ("https://mirrors.tuna.tsinghua.edu.cn/lxc-images", "http://192.168.1.2:8080/lxc-images/",
+                   "https://images.linuxcontainers.org"):
+            self.assertIsNone(fnlxc.validate_mirror_url(ok), ok)
+        for bad in ("file:///etc", "ftp://x/y", "https://u:p@x/y", "https://x/y?q=1", "https://x/a b",
+                    "https://x/\"a", "javascript:alert(1)", "", "https://x/y\n"):
+            self.assertIsNotNone(fnlxc.validate_mirror_url(bad), bad)
+
+    def test_open_nofollow_rejects_directory(self):
+        f = self.root / "a.bin"
+        f.write_bytes(b"ok")
+        with fnlxc.open_nofollow(str(f)) as fh:
+            self.assertEqual(fh.read(), b"ok")
+        with self.assertRaises(OSError):
+            fnlxc.open_nofollow(str(self.root))
+
+
+HOMELAB_CONFIG = """lxc.rootfs.path = dir:/vol1/1000/lxc/homelab/rootfs
+lxc.uts.name = homelab
+lxc.include = /usr/share/lxc/config/common.conf
+lxc.arch = linux64
+lxc.net.0.type = veth
+lxc.net.0.link = enp3s0-ovs
+lxc.net.0.hwaddr = 00:16:3e:2d:2d:30
+lxc.net.0.flags = up
+lxc.net.0.name = eth0
+lxc.net.0.ipv4.address = 192.168.3.130/24
+lxc.net.0.ipv4.gateway = 192.168.3.1
+lxc.start.auto = 0
+lxc.start.delay = 2
+lxc.tty.max = 1
+lxc.apparmor.profile = unconfined
+lxc.apparmor.allow_nesting = 1
+lxc.mount.auto = proc:mixed sys:mixed cgroup:mixed
+lxc.cgroup.devices.allow = a
+lxc.environment = PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+lxc.cgroup2.memory.max = 4096M
+lxc.cgroup2.memory.swap.max = 2048M
+#container_order=0
+"""
+
+
+def editor_updates(text):
+    """模拟前端 saveConfig：/^\\s*(\\w[\\w.]*)\\s*=\\s*(.+)\\s*$/ 逐行收集"""
+    import re as _re
+    out = {}
+    for line in text.split("\n"):
+        m = _re.match(r"^\s*(\w[\w.]*)\s*=\s*(.+)\s*$", line)
+        if m:
+            out[m.group(1).strip()] = m.group(2).strip()
+    return out
+
+
+class ConfigUpdateSecurityTests(unittest.TestCase):
+    LXC = "/vol1/1000/lxc"
+
+    def check(self, updates, existing=HOMELAB_CONFIG):
+        return fnlxc.check_config_updates("homelab", existing.splitlines(True), updates, self.LXC)
+
+    def test_homelab_config_saves_unchanged_and_with_normal_edits(self):
+        ups = editor_updates(HOMELAB_CONFIG)
+        self.assertIn("lxc.rootfs.path", ups)
+        self.assertIsNone(self.check(ups))
+        ups.update({"lxc.cgroup2.memory.max": "8192M", "lxc.start.auto": "1", "lxc.net.0.ipv4.address": "192.168.3.131/24"})
+        self.assertIsNone(self.check(ups))
+
+    def test_allowed_new_values(self):
+        for k, v in (("lxc.mount.entry", "/vol2/1000/media mnt/media none bind,create=dir 0 0"),
+                     ("lxc.mount.entry", "tmpfs tmp tmpfs defaults 0 0"),
+                     ("lxc.rootfs.path", "dir:/vol1/1000/lxc/homelab/rootfs2"),
+                     ("lxc.include", "/usr/share/lxc/config/nesting.conf"),
+                     ("lxc.environment", "TZ=Asia/Shanghai")):
+            self.assertIsNone(self.check({k: v}), (k, v))
+
+    def test_rejected_values(self):
+        for k, v, why in (
+                ("lxc.hook.pre-start", "/bin/sh -c 'id > /tmp/x'", "lxc.hook"),
+                ("lxc.hook.mount", "/tmp/x", "lxc.hook"),
+                ("lxc.hook.autodev", "/tmp/x", "lxc.hook"),
+                ("lxc.mount.fstab", "/etc/fstab", "fstab"),
+                ("lxc.mount.entry", "/ mnt/host none bind 0 0", "存储空间数据区"),
+                ("lxc.mount.entry", "/etc mnt/etc none bind 0 0", "存储空间数据区"),
+                ("lxc.mount.entry", "/vol1/@appdata mnt/x none bind 0 0", "存储空间数据区"),
+                ("lxc.mount.entry", "/vol1/../etc mnt/x none bind 0 0", "存储空间数据区"),
+                ("lxc.mount.entry", "/vol1 mnt/x none bind 0 0", "存储空间数据区"),
+                ("lxc.mount.entry", "etc mnt none bind 0 0", "不是绝对路径"),
+                ("lxc.rootfs.path", "dir:/", "容器目录"),
+                ("lxc.rootfs.path", "dir:/vol1/1000/lxc/other/rootfs", "容器目录"),
+                ("lxc.rootfs.path", "dir:/vol1/1000/lxc/homelab/../other/rootfs", "容器目录"),
+                ("lxc.rootfs.path", "overlay:/a:/b", "dir:"),
+                ("lxc.include", "/etc/lxc/evil.conf", "/usr/share/lxc/config"),
+                ("lxc.include", "/usr/share/lxc/config/../../../tmp/x", "/usr/share/lxc/config"),
+                ("lxc.apparmor.profile", "lxc-container-default", "安全敏感"),
+                ("lxc.cgroup.devices.allow", "c 1:1 rwm", "安全敏感"),
+                ("lxc.cap.drop", "", "安全敏感"),
+                ("foo", "bar", "键名")):
+            err = self.check({k: v})
+            self.assertIsNotNone(err, (k, v))
+            self.assertIn(why, err, (k, v))
+            self.assertIn(k, err)        # 指出是哪一行
+
+
+@unittest.skipUnless(getattr(fnlxc, "HAS_AIOHTTP", False), "需要 aiohttp")
+class ConfigEditorDiffTests(unittest.TestCase):
+    BASE = ("lxc.rootfs.path = dir:{root}/rootfs\n"
+            "lxc.uts.name = ct\n"
+            "lxc.include = /usr/share/lxc/config/common.conf\n"
+            "lxc.mount.entry = /vol1/1000/a mnt/a none bind 0 0\n"
+            "lxc.cgroup2.memory.max = 512M")          # 末行故意不带换行
+
+    def _run(self, payload, running=False):
+        from aiohttp import web
+        from aiohttp.test_utils import TestClient, TestServer
+        calls = []
+
+        async def fake_lxc(cmd, args, timeout=30):
+            calls.append(cmd)
+            return {"code": 0, "stdout": "State: RUNNING" if running and cmd == "info" else "State: STOPPED", "stderr": ""}
+
+        async def go():
+            app = web.Application()
+            fnlxc.setup_routes(app)
+            async with TestClient(TestServer(app)) as client:
+                r = await client.put("/api/lxc/ct/config", json=payload)
+                return r.status, await r.json()
+        with tempfile.TemporaryDirectory() as t:
+            ct = Path(t) / "ct"
+            (ct / "rootfs").mkdir(parents=True)
+            cfg = ct / "config"
+            cfg.write_text(self.BASE.format(root=ct), encoding="utf-8")
+            with patch.object(fnlxc, "LXC_PATH", t), patch.object(fnlxc, "async_run_lxc", side_effect=fake_lxc):
+                status, body = asyncio.run(go())
+            return status, body, cfg.read_text(encoding="utf-8"), calls
+
+    def test_no_change_does_not_restart(self):
+        status, body, _, calls = self._run({"updates": {"lxc.uts.name": "ct"}, "adds": [], "removes": []}, running=True)
+        self.assertEqual(status, 200)
+        self.assertFalse(body["data"]["changed"])
+        self.assertNotIn("stop", calls)
+
+    def test_remove_add_and_update(self):
+        status, body, text, _ = self._run({
+            "updates": {"lxc.cgroup2.memory.max": "1G"},
+            "adds": [{"key": "lxc.mount.entry", "value": "/vol2/1000/b mnt/b none bind 0 0"}],
+            "removes": [{"key": "lxc.mount.entry", "value": "/vol1/1000/a mnt/a none bind 0 0"}],
+        })
+        self.assertEqual(status, 200, body)
+        self.assertNotIn("/vol1/1000/a", text)
+        self.assertIn("lxc.mount.entry = /vol2/1000/b mnt/b none bind 0 0\n", text)
+        self.assertIn("lxc.cgroup2.memory.max = 1G\n", text)
+        self.assertNotIn("1Glxc", text)
+
+    def test_add_is_security_checked_and_rootfs_not_removable(self):
+        status, body, text, _ = self._run({"adds": [{"key": "lxc.hook.pre-start", "value": "/bin/sh"}]})
+        self.assertEqual(status, 400)
+        self.assertIn("lxc.hook", body["error"])
+        status, body, _, _ = self._run({"removes": [{"key": "lxc.rootfs.path", "value": "x"}]})
+        self.assertEqual(status, 400)
+
+
+class AdminGuardTests(unittest.TestCase):
+    def setUp(self):
+        p = patch.object(fnlxc, "_trim_header_logged", 0)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_isadmin_values(self):
+        for v in ("1", "true", "True", "yes", " 1 "):
+            self.assertTrue(fnlxc.trim_request_is_admin({"X-Trim-Isadmin": v}), v)
+        for v in ("0", "false", "False", "no", "", "TRUE", "admin"):
+            self.assertFalse(fnlxc.trim_request_is_admin({"X-Trim-Isadmin": v}), v)
+        self.assertTrue(fnlxc.trim_request_is_admin({}))                       # 本机直连 socket
+        self.assertTrue(fnlxc.trim_request_is_admin({"x-trim-userid": "1001"}))  # 没有 isadmin 头
+        self.assertFalse(fnlxc.trim_request_is_admin({"x-trim-isadmin": "0"}))  # 头名大小写不敏感
+
+    def test_guard_paths(self):
+        deny = {"X-Trim-Isadmin": "0", "X-Trim-Userid": "1001"}
+        gw = fnlxc.GATEWAY_PREFIX
+        for p in ("/api/lxc/list", gw + "/api/settings", "/api/lxc/web/terminal", "/api"):
+            self.assertTrue(fnlxc.admin_guard_denies(p, deny), p)
+            self.assertFalse(fnlxc.admin_guard_denies(p, {"X-Trim-Isadmin": "1"}), p)
+            self.assertFalse(fnlxc.admin_guard_denies(p, {}), p)
+        for p in (gw + "/", gw + "/app.js", "/apix", gw + "/apiary"):
+            self.assertFalse(fnlxc.admin_guard_denies(p, deny), p)
+
+    def test_header_log_limited_and_no_sensitive_values(self):
+        h = {"X-Trim-Userid": "1001", "X-Trim-Isadmin": "1", "X-Trim-Username": "alice",
+             "X-Trim-Token": "SECRET-TOKEN", "Cookie": "sid=SECRET"}
+        with self.assertLogs(fnlxc.logger, "INFO") as logs:
+            for _ in range(5):
+                fnlxc.log_trim_headers_once(h)
+            self.assertFalse(fnlxc.log_trim_headers_once({"Cookie": "x"}))
+        lines = [r for r in logs.output if "网关请求头检查" in r]
+        self.assertEqual(len(lines), 3)
+        self.assertIn("x-trim-isadmin", lines[0])
+        self.assertIn("x-trim-token", lines[0])
+        self.assertIn("'1'", lines[0])
+        for line in lines:
+            self.assertNotIn("SECRET", line)
+            self.assertNotIn("alice", line)
+
+    def test_terminal_identity(self):
+        self.assertEqual(fnlxc.terminal_session_identity({"X-Trim-Isadmin": "1", "X-Trim-Userid": "1000"}), (True, "1000"))
+        self.assertEqual(fnlxc.terminal_session_identity({"X-Trim-Isadmin": "0", "X-Trim-Userid": "1001"}), (False, "1001"))
+        self.assertEqual(fnlxc.terminal_session_identity({}), (True, "local"))
+        self.assertEqual(fnlxc.terminal_session_identity({"X-Trim-Isadmin": "1", "X-Trim-Userid": "a b\n"}), (True, "?"))
+
+    @unittest.skipUnless(fnlxc.HAS_AIOHTTP, "需要 aiohttp")
+    def test_middleware_returns_403_json(self):
+        async def run():
+            called = []
+
+            async def handler(req):
+                called.append(1)
+                return fnlxc.web.json_response({"success": True})
+            req = SimpleNamespace(path="/api/lxc/list", method="GET", headers={"X-Trim-Isadmin": "0"})
+            resp = await fnlxc.admin_guard_middleware(req, handler)
+            self.assertEqual(resp.status, 403)
+            self.assertIn(fnlxc.ADMIN_ONLY_MSG, json.loads(resp.text)["error"])
+            self.assertEqual(called, [])
+            req.headers = {"X-Trim-Isadmin": "1"}
+            self.assertEqual((await fnlxc.admin_guard_middleware(req, handler)).status, 200)
+        asyncio.run(run())
+
+    def test_socket_permissions(self):
+        with patch.object(fnlxc, "_is_root", return_value=True), \
+                patch.object(fnlxc.os, "chown", create=True) as chown, patch.object(fnlxc.os, "chmod") as chmod:
+            fnlxc.secure_socket_permissions("/x.sock")
+        chown.assert_called_once_with("/x.sock", 0, 0)
+        chmod.assert_called_once_with("/x.sock", 0o660)
+        main_sh = (Path(__file__).resolve().parents[1] / "cmd" / "main").read_text(encoding="utf-8")
+        self.assertNotIn("chmod 666", main_sh)
+        self.assertIn("chmod 660", main_sh)
 
 
 if __name__ == "__main__":
