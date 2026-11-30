@@ -391,7 +391,7 @@ class UninstallTests(unittest.TestCase):
 TRIM_ACL_ERR = "ERROR: lsetxattr rootfs/usr/bin/x system.trim_acl= failed: Invalid argument\n"
 ORIG_CONFIG = ("lxc.include = /usr/share/lxc/config/common.conf\n"
                "lxc.rootfs.path = dir:/somewhere/else/rootfs\n"
-               "lxc.net.0.type = veth\nlxc.net.0.ipv4.address = 192.168.3.130/24\n"
+               "lxc.net.0.type = veth\nlxc.net.0.ipv4.address = 192.168.1.130/24\n"
                "lxc.cgroup2.memory.max = 2G\nlxc.start.auto = 1\n")
 
 
@@ -492,7 +492,7 @@ class RestoreBackupTests(unittest.TestCase):
         config = (ct / "config").read_text(encoding="utf-8")
         self.assertIn(f"lxc.rootfs.path = dir:{os.path.join(str(self.lxc), 'homelab', 'rootfs')}\n", config)
         self.assertNotIn("/somewhere/else", config)
-        self.assertIn("lxc.net.0.ipv4.address = 192.168.3.130/24", config)
+        self.assertIn("lxc.net.0.ipv4.address = 192.168.1.130/24", config)
         self.assertIn("lxc.cgroup2.memory.max = 2G", config)
         self.assertTrue((ct / "fstab").is_file())
         self.assertTrue((ct / "rootfs" / "new.txt").is_file())
@@ -1142,11 +1142,11 @@ lxc.include = /usr/share/lxc/config/common.conf
 lxc.arch = linux64
 lxc.net.0.type = veth
 lxc.net.0.link = enp3s0-ovs
-lxc.net.0.hwaddr = 00:16:3e:2d:2d:30
+lxc.net.0.hwaddr = 00:16:3e:00:00:01
 lxc.net.0.flags = up
 lxc.net.0.name = eth0
-lxc.net.0.ipv4.address = 192.168.3.130/24
-lxc.net.0.ipv4.gateway = 192.168.3.1
+lxc.net.0.ipv4.address = 192.168.1.130/24
+lxc.net.0.ipv4.gateway = 192.168.1.1
 lxc.start.auto = 0
 lxc.start.delay = 2
 lxc.tty.max = 1
@@ -1182,7 +1182,7 @@ class ConfigUpdateSecurityTests(unittest.TestCase):
         ups = editor_updates(HOMELAB_CONFIG)
         self.assertIn("lxc.rootfs.path", ups)
         self.assertIsNone(self.check(ups))
-        ups.update({"lxc.cgroup2.memory.max": "8192M", "lxc.start.auto": "1", "lxc.net.0.ipv4.address": "192.168.3.131/24"})
+        ups.update({"lxc.cgroup2.memory.max": "8192M", "lxc.start.auto": "1", "lxc.net.0.ipv4.address": "192.168.1.131/24"})
         self.assertIsNone(self.check(ups))
 
     def test_allowed_new_values(self):

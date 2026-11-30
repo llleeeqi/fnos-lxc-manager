@@ -6,8 +6,10 @@
 
 飞牛 fnOS 上的 LXC 系统容器管理面板。**不需要 ZFS**，直接用飞牛默认的 Btrfs 存储卷。
 
-[![Release](https://img.shields.io/badge/version-v2.6.4-0969da?style=flat-square)](https://github.com/llleeeqi/fnos-lxc-manager/releases)
+[![Release](https://img.shields.io/github/v/release/llleeeqi/fnos-lxc-manager?style=flat-square&color=0969da)](https://github.com/llleeeqi/fnos-lxc-manager/releases)
 [![Platform](https://img.shields.io/badge/fnOS-x86__64-2da44e?style=flat-square)](https://github.com/llleeeqi/fnos-lxc-manager)
+[![Run as](https://img.shields.io/badge/run--as-root-d1242f?style=flat-square)](#为什么没有上架飞牛应用中心)
+[![App Center](https://img.shields.io/badge/应用中心-未上架（手动安装）-bf8700?style=flat-square)](#为什么没有上架飞牛应用中心)
 [![License](https://img.shields.io/badge/license-MIT-8b949e?style=flat-square)](./LICENSE)
 [![Stars](https://img.shields.io/github/stars/llleeeqi/fnos-lxc-manager?style=flat-square&logo=github)](https://github.com/llleeeqi/fnos-lxc-manager/stargazers)
 
@@ -20,14 +22,20 @@
 
 <table>
   <tr>
-    <td><img src="./docs/images/dashboard.png" alt="概览" /></td>
-    <td><img src="./docs/images/monitor.png" alt="监控" /></td>
+    <td><img src="./docs/images/dashboard.png" alt="概览" /><br /><sub>概览：运行状态与 LXC 服务</sub></td>
+    <td><img src="./docs/images/monitor.png" alt="信息监控" /><br /><sub>信息监控：全部运行中容器持续采样，保留 5 分钟</sub></td>
   </tr>
   <tr>
-    <td><img src="./docs/images/storage-wizard.png" alt="选择存储卷" /></td>
-    <td><img src="./docs/images/install-fpk.png" alt="手动安装" /></td>
+    <td><img src="./docs/images/containers.png" alt="容器列表" /><br /><sub>容器列表</sub></td>
+    <td><img src="./docs/images/detail.png" alt="容器详情" /><br /><sub>容器详情：信息概览 / 监控 / 快照 / 备份 / 设置</sub></td>
+  </tr>
+  <tr>
+    <td><img src="./docs/images/settings.png" alt="设置" /><br /><sub>设置：备份与模板路径可放到其他存储空间</sub></td>
+    <td><img src="./docs/images/install-fpk.png" alt="手动安装" /><br /><sub>应用中心 → 手动安装</sub></td>
   </tr>
 </table>
+
+<sub>截图中的 IP、IPv6、MAC 地址已替换为示例值。</sub>
 
 ## 主要改动与功能
 
@@ -36,7 +44,8 @@
 - **创建选项对齐 PVE**：支持限制 CPU / 内存 / Swap，设静态 IPv4/v6、固定 MAC、VLAN、MTU、DNS、Root 密码、SSH 公钥、环境变量，支持无特权容器。
 - **国内源 + Web 终端**：内置清华 TUNA 模板源（先下载到本地再建容器）；自带网页终端（兼容 Alpine 的 `ash`）。
 - **实时监控 + 在线升级 LXC**：开启监控后每秒采样所有运行中容器（保留 5 分钟曲线，切页面不断）；概览页可以直接检查并调用 `apt` 升级宿主机的 `lxc / lxcfs`。
-- **应用中心兼容**：修掉了导致飞牛应用中心“服务异常”的几个打包坑；手动上传新版 `.fpk` 覆盖升级时自动从 `/var/lib/lxcmanager` 找回原有配置，不会每次重填。
+- **备份与恢复更可靠**：恢复先在临时目录完成，成功后才替换原容器，失败自动放回；恢复进度和失败原因直接显示在容器卡片上。备份可以放到机械盘等其他存储空间，改路径时可一键迁移旧备份。
+- **应用中心兼容**：修掉了导致飞牛应用中心“服务异常”的几个打包坑；手动上传新版 `.fpk` 覆盖升级时自动从 `/var/lib/lxcmanager` 找回原有配置，不会每次重填；卸载时可选择连同本应用装的 LXC 包一起干净移除。
 
 ## 安装
 
@@ -56,6 +65,24 @@
 - **socket 仅 root 可连**：后端 Unix socket 权限为 `0660 root:root`，只有 root 与以 root 运行的飞牛统一网关能连接，普通本地用户无法直连这个 root API。
 - **仅管理员可用**：网关转发的请求带 `X-Trim-Isadmin`，非管理员访问任何 `/api/*`（含网页终端）都返回 403；终端会话在建连时绑定网关 UID 并记入日志。
 - **输入校验**：容器/快照/备份/模板名严格校验，文件读写删除前 `realpath` 确认仍在对应目录内并拒绝符号链接；容器配置编辑禁止 `lxc.hook.*`、`lxc.mount.fstab`、挂载 `/volN/` 以外的宿主路径、把 rootfs 移出容器目录、`lxc.include` 引用 `/usr/share/lxc/config/` 以外的文件；镜像源只接受 http/https。
+
+## 为什么没有上架飞牛应用中心
+
+**本项目没有申请提交飞牛应用中心，只通过 GitHub Releases 发布，需要手动安装。** 原因是 root 权限：
+
+- 飞牛应用上架规则第 1 条是「root 权限应用无法上架」，开发文档也写明 `run-as: root` 仅限飞牛官方合作的企业开发者使用，第三方应用不能以 root 权限上架。
+- LXC 管理离不开 root：创建和启动系统容器、给容器接宿主网桥、创建/删除 btrfs 子卷与快照、`btrfs send/receive` 备份恢复、安装与升级 `lxc` 软件包，都需要 root。改成普通应用用户（`run-as: package`）运行，连 `lxc` 都装不上，核心功能就没有了。
+
+其余上架规则都按要求做了：
+
+| 规则 | 现状 |
+| --- | --- |
+| 走统一网关、不监听公网端口 | 只通过飞牛统一网关的 Unix socket 访问，不监听任何 TCP 端口 |
+| platform 与真机自测 | `x86`，每个版本都在真实 fnOS 设备上安装、升级、卸载验证过 |
+| 文件读写校验路径安全 | 文件名严格校验 + `realpath` 边界检查 + 拒绝符号链接；自定义路径限定在存储空间内已存在的文件夹；配置编辑禁止 `lxc.hook.*` 与宿主系统路径挂载（详见下方「安全模型」） |
+| 付费内容声明 | 无付费内容 |
+| 版本号三段式 | 是，例如 `2.7.5` |
+| 名称不以「飞牛」开头 | `LXC 容器管理` |
 
 ## 文档目录
 

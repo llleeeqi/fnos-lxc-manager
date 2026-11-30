@@ -2255,7 +2255,7 @@ def write_container_network_config_by_type(name, network_type, ipv4=None, gatewa
     静态地址（可选，PVE 式）：
       ipv4     形如 "192.168.1.100/24"
       gateway  形如 "192.168.1.1"
-      ipv6     形如 "2408:8248:7020:6430::100/64"
+      ipv6     形如 "2001:db8:1::100/64"
       ipv6_gw  形如 "fe80::1"
     不传则走 DHCP（容器内自行获取）。
     """
