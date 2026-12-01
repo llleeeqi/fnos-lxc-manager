@@ -1439,7 +1439,62 @@ async function renderDetailMeta(body) {
           <button class="btn btn-sm btn-primary" onclick="saveMetaOrder()">保存</button>
         </div>
       </div>
+    </div>
+    <div class="detail-section">
+      <h4>设备直通</h4>
+      <div id="meta-devices" class="meta-edit-group"><div class="help-text">正在检测宿主设备…</div></div>
     </div>`;
+  renderDeviceOptions('meta-devices', 'md', c.devices || {}, true);
+}
+
+// 设备直通选项（核显 / TUN / FUSE）：详情页与创建表单共用。prefix 区分两处的元素 id。
+let hostDevicesCache = null;
+async function loadHostDevices() {
+  if (!hostDevicesCache) {
+    const r = await sys('/system/devices');
+    hostDevicesCache = r.data;
+  }
+  return hostDevicesCache;
+}
+async function renderDeviceOptions(boxId, prefix, current, withSave) {
+  const box = document.getElementById(boxId);
+  if (!box) return;
+  let d;
+  try { d = await loadHostDevices(); }
+  catch (e) { box.innerHTML = `<div class="help-text">检测宿主设备失败：${esc(e.message)}</div>`; return; }
+  const gpuOpts = ['<option value="">不直通</option>']
+    .concat((d.gpus || []).map(g => `<option value="${escAttr(g.node)}" ${current.gpu === g.node ? 'selected' : ''}>${esc([g.vendor, g.driver, g.node].filter(Boolean).join(' · '))}</option>`))
+    .join('');
+  const fixedRows = (d.fixed || []).map(f => `
+    <div class="meta-edit-row">
+      <label>${esc(f.label)}</label>
+      <label class="toggle"><input type="checkbox" id="${prefix}-dev-${escAttr(f.key)}" ${current[f.key] ? 'checked' : ''} ${f.available ? '' : 'disabled'}><span class="toggle-slider"></span></label>
+      ${f.available ? '' : '<span class="field-hint">宿主上没有该设备</span>'}
+    </div>`).join('');
+  box.innerHTML = `
+    <div class="meta-edit-row">
+      <label>核显（渲染节点）</label>
+      <select id="${prefix}-dev-gpu" ${(d.gpus || []).length ? '' : 'disabled'}>${gpuOpts}</select>
+      ${(d.gpus || []).length ? '' : '<span class="field-hint">宿主上没有检测到核显</span>'}
+    </div>
+    ${fixedRows}
+    <div class="help-text">核显与宿主共享（宿主照常可用），用于硬件视频编解码、浏览器加速；容器内运行程序的用户需加入 render 组。
+      TUN 用于 VPN、Clash TUN 模式、Tailscale；FUSE 用于 rclone、sshfs 等。直通的设备扩大了容器能接触的宿主内核接口，按需开启。</div>
+    ${withSave ? `<div class="meta-edit-row"><button class="btn btn-sm btn-primary" onclick="saveDevices()">保存</button><span class="field-hint">运行中的容器需重启后生效</span></div>` : ''}`;
+}
+function readDeviceOptions(prefix) {
+  const g = id => document.getElementById(`${prefix}-dev-${id}`);
+  return {
+    gpu: g('gpu') ? g('gpu').value : '',
+    tun: !!(g('tun') && g('tun').checked),
+    fuse: !!(g('fuse') && g('fuse').checked)
+  };
+}
+async function saveDevices() {
+  try {
+    const r = await lxc(`/${encodeURIComponent(currentContainer)}/devices`, 'PUT', readDeviceOptions('md'));
+    toast(r.message || '已保存', 'success');
+  } catch (e) { toast('保存失败: ' + e.message, 'error'); }
 }
 
 async function saveMetaDesc() {
@@ -2779,6 +2834,7 @@ async function createFromProxmox(file) {
 async function refreshLocalTemplateSelect() {
   const sel = document.getElementById('cl-template');
   if (!sel) return;
+  if (!document.getElementById('cl-dev-gpu')) renderDeviceOptions('cl-devices', 'cl', {}, false);
   try {
     const r = await sys('/templates/cached');
     const items = r.data || [];
@@ -2826,6 +2882,7 @@ async function handleCreateFromLocal(e) {
     hostname: val('cl-hostname') || null,
     network_type: netType,
     unprivileged: !!(document.getElementById('cl-unprivileged') || {}).checked,
+    devices: readDeviceOptions('cl'),
     ipv4_mode: v4mode,
     ipv6_mode: v6mode,
     ipv4_address: ipv4 || null,

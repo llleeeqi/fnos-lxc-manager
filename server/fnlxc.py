@@ -89,7 +89,7 @@ APP_ROOT = os.path.normpath(os.environ.get("TRIM_APPDEST", os.path.join(os.path.
 UI_DIR = os.path.join(APP_ROOT, "ui")
 
 # 版本号：build.sh 把 manifest 的 version 写进 app/.version，优先读它；常量只是兜底
-APP_VERSION_FALLBACK = "2.7.9"
+APP_VERSION_FALLBACK = "2.8.0"
 
 
 def _read_app_version():
@@ -1917,12 +1917,15 @@ def get_container_info(name, allow_ip_attach=True):
 
     # MAC 与权限模式：从 config 读真实值，前端元数据页据此回填
     info["privileged"] = True
+    info["devices"] = {"gpu": "", "tun": False, "fuse": False}
     try:
         _cfg = get_container_config_path(name)
         if os.path.isfile(_cfg):
             with open(_cfg) as _f:
                 _has_idmap = False
-                for _line in _f:
+                _cfg_lines = _f.readlines()
+                info["devices"] = container_devices_from_lines(_cfg_lines)
+                for _line in _cfg_lines:
                     _t = _line.strip()
                     if _t.startswith("lxc.net.0.hwaddr"):
                         info["mac"] = _t.split("=", 1)[1].strip()
@@ -2467,6 +2470,312 @@ def restore_template_modes(template_path, rootfs, timeout=600):
     finally:
         if proc and proc.poll() is None:
             proc.kill()
+
+
+# ── 设备直通（核显 / TUN / FUSE）──────────────────────────
+# 每个设备在 config 里是一行 cgroup 放行 + 一行 bind 挂载，前面加一行标记注释便于识别和删除。
+# TUN、FUSE 在宿主上是 0666，容器里直接可用；核显渲染节点是 root:render 0660，
+# 无特权容器要在宿主上给「容器内 render 组对应的宿主 gid」加一条 ACL（宿主原有权限不动）。
+DEVICE_MARK = "# fnlxc-device:"
+FIXED_DEVICES = {
+    "tun": {"path": "/dev/net/tun", "target": "dev/net/tun", "label": "TUN（VPN / Clash TUN / Tailscale）"},
+    "fuse": {"path": "/dev/fuse", "target": "dev/fuse", "label": "FUSE（rclone、sshfs 等用户态文件系统）"},
+}
+DRI_DIR = "/dev/dri"
+RENDER_NODE_RE = re.compile(r"renderD\d{3}")
+
+
+def _char_device(path):
+    """返回 (major, minor, st)；不是字符设备返回 None。"""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    if not stat.S_ISCHR(st.st_mode):
+        return None
+    return os.major(st.st_rdev), os.minor(st.st_rdev), st
+
+
+def _read_sys(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+GPU_VENDORS = {"0x8086": "Intel", "0x1002": "AMD", "0x10de": "NVIDIA"}
+
+
+def list_render_nodes():
+    """宿主上的 GPU 渲染节点（/dev/dri/renderD*）。"""
+    nodes = []
+    try:
+        names = sorted(os.listdir(DRI_DIR))
+    except OSError:
+        return nodes
+    for n in names:
+        if not RENDER_NODE_RE.fullmatch(n):
+            continue
+        dev = _char_device(posixpath.join(DRI_DIR, n))
+        if not dev:
+            continue
+        major, minor, st = dev
+        sysdev = f"/sys/class/drm/{n}/device"
+        vendor = _read_sys(f"{sysdev}/vendor")
+        try:
+            group = __import__("grp").getgrgid(st.st_gid).gr_name
+        except (KeyError, ImportError):
+            group = str(st.st_gid)
+        nodes.append({
+            "node": n, "path": posixpath.join(DRI_DIR, n), "major": major, "minor": minor,
+            "gid": st.st_gid, "group": group, "mode": oct(stat.S_IMODE(st.st_mode)),
+            "driver": os.path.basename(os.path.realpath(f"{sysdev}/driver")) if os.path.exists(f"{sysdev}/driver") else "",
+            "vendor": GPU_VENDORS.get(vendor, vendor),
+            "pci": os.path.basename(os.path.realpath(sysdev)) if os.path.exists(sysdev) else "",
+        })
+    return nodes
+
+
+def available_devices():
+    """界面可选的设备：TUN / FUSE（宿主上存在才可选）和各个渲染节点。"""
+    fixed = []
+    for key, d in FIXED_DEVICES.items():
+        dev = _char_device(d["path"])
+        fixed.append({"key": key, "label": d["label"], "path": d["path"], "available": bool(dev),
+                      "mode": oct(stat.S_IMODE(dev[2].st_mode)) if dev else ""})
+    return {"fixed": fixed, "gpus": list_render_nodes(), "acl_tool": bool(shutil.which("setfacl"))}
+
+
+def _device_spec(key):
+    """key 为 tun / fuse / renderD128 …；返回 (路径, 容器内路径, major, minor)，宿主上不存在返回 None。"""
+    if key in FIXED_DEVICES:
+        path, target = FIXED_DEVICES[key]["path"], FIXED_DEVICES[key]["target"]
+    elif RENDER_NODE_RE.fullmatch(key or ""):
+        path, target = posixpath.join(DRI_DIR, key), f"dev/dri/{key}"
+    else:
+        return None
+    dev = _char_device(path)
+    if not dev:
+        return None
+    return path, target, dev[0], dev[1]
+
+
+def device_config_lines(key):
+    spec = _device_spec(key)
+    if not spec:
+        return None
+    path, target, major, minor = spec
+    return [
+        f"{DEVICE_MARK} {key}\n",
+        f"lxc.cgroup2.devices.allow = c {major}:{minor} rwm\n",
+        f"lxc.mount.entry = {path} {target} none bind,optional,create=file\n",
+    ]
+
+
+def container_devices_from_lines(lines):
+    """从 config 里读出已直通的设备：{"gpu": "renderD128" 或 "", "tun": bool, "fuse": bool}。"""
+    keys = set()
+    for line in lines:
+        s = line.strip()
+        if s.startswith(DEVICE_MARK):
+            keys.add(s[len(DEVICE_MARK):].strip())
+            continue
+        key, sep, value = s.partition("=")
+        if sep and key.strip() == "lxc.mount.entry":
+            src = (value.split() or [""])[0]
+            for k, d in FIXED_DEVICES.items():
+                if src == d["path"]:
+                    keys.add(k)
+            m = re.fullmatch(r"/dev/dri/(renderD\d{3})", src)
+            if m:
+                keys.add(m.group(1))
+    gpus = sorted(k for k in keys if RENDER_NODE_RE.fullmatch(k))
+    return {"gpu": gpus[0] if gpus else "", "tun": "tun" in keys, "fuse": "fuse" in keys}
+
+
+def container_devices(name):
+    try:
+        with open(get_container_config_path(name), encoding="utf-8") as f:
+            return container_devices_from_lines(f.readlines())
+    except OSError:
+        return {"gpu": "", "tun": False, "fuse": False}
+
+
+def _is_device_line(line, keys_paths):
+    s = line.strip()
+    if s.startswith(DEVICE_MARK):
+        return True
+    key, sep, value = s.partition("=")
+    if not sep:
+        return False
+    key, value = key.strip(), value.strip()
+    if key == "lxc.mount.entry":
+        src = (value.split() or [""])[0]
+        return src in keys_paths["paths"] or bool(re.fullmatch(r"/dev/dri/renderD\d{3}", src))
+    if key in ("lxc.cgroup2.devices.allow", "lxc.cgroup.devices.allow"):
+        return value in keys_paths["allows"]
+    return False
+
+
+def set_container_devices(name, wanted):
+    """按 wanted（{"gpu": "renderD128"/"", "tun": bool, "fuse": bool}）重写 config 里的设备直通行。
+
+    只增删本应用写的设备行，其他配置原样保留。返回 (ok, 错误说明, 新状态)。"""
+    gpu = str(wanted.get("gpu") or "").strip()
+    keys = [k for k in ("tun", "fuse") if wanted.get(k)]
+    if gpu:
+        if not RENDER_NODE_RE.fullmatch(gpu):
+            return False, f"无效的渲染节点: {gpu}", None
+        keys.append(gpu)
+    new_block = []
+    for k in keys:
+        block = device_config_lines(k)
+        if not block:
+            return False, f"宿主上没有设备 {k}", None
+        new_block += block
+    config_path = get_container_config_path(name)
+    try:
+        with open(config_path, encoding="utf-8") as f:
+            lines = f.readlines()
+    except OSError as e:
+        return False, f"读取配置失败: {e}", None
+    # 要删除的旧行：所有已知设备路径的挂载行和对应的 cgroup 放行行
+    old = container_devices_from_lines(lines)
+    old_keys = [k for k in ("tun", "fuse") if old[k]] + ([old["gpu"]] if old["gpu"] else [])
+    paths, allows = set(d["path"] for d in FIXED_DEVICES.values()), set()
+    for k in set(old_keys) | set(keys):
+        spec = _device_spec(k)
+        if spec:
+            paths.add(spec[0])
+            allows.add(f"c {spec[2]}:{spec[3]} rwm")
+    kp = {"paths": paths, "allows": allows}
+    kept = [l for l in lines if not _is_device_line(l, kp)]
+    if kept and not kept[-1].endswith("\n"):
+        kept[-1] += "\n"
+    tmp = config_path + ".fnlxc-tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.writelines(kept + new_block)
+        os.replace(tmp, config_path)
+    except OSError as e:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        return False, f"写入配置失败: {e}", None
+    logger.info("容器 %s 设备直通: %s", name, keys or "无")
+    return True, "", container_devices_from_lines(kept + new_block)
+
+
+def container_group_gid(rootfs, names=("render", "video")):
+    """读容器自己的 /etc/group，返回第一个存在的组的 (组名, gid)。"""
+    path = os.path.join(rootfs, "etc", "group")
+    if os.path.islink(path) or os.path.realpath(path) != os.path.abspath(path):
+        return None
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            rows = [l.rstrip("\n").split(":") for l in f]
+    except OSError:
+        return None
+    groups = {r[0]: r[2] for r in rows if len(r) >= 3}
+    for n in names:
+        if n in groups and groups[n].isdigit():
+            return n, int(groups[n])
+    return None
+
+
+# POSIX ACL 的 xattr 二进制格式（linux/posix_acl_xattr.h）
+_ACL_USER_OBJ, _ACL_USER, _ACL_GROUP_OBJ, _ACL_GROUP, _ACL_MASK, _ACL_OTHER = 0x01, 0x02, 0x04, 0x08, 0x10, 0x20
+_ACL_UNDEFINED_ID = 0xFFFFFFFF
+_ACL_XATTR = "system.posix_acl_access"
+
+
+def acl_with_group(raw, mode, gid, perm=6):
+    """在现有 ACL（raw 为 xattr 内容，None 表示没有 ACL）里加/改一条组权限，返回新的 xattr 内容。"""
+    import struct as _st
+    entries = {}
+    if raw:
+        version, = _st.unpack_from("<I", raw, 0)
+        if version != 2 or (len(raw) - 4) % 8:
+            raise ValueError("无法识别的 ACL 格式")
+        for off in range(4, len(raw), 8):
+            tag, p, eid = _st.unpack_from("<HHI", raw, off)
+            entries[(tag, eid)] = p
+    else:
+        entries[(_ACL_USER_OBJ, _ACL_UNDEFINED_ID)] = (mode >> 6) & 7
+        entries[(_ACL_GROUP_OBJ, _ACL_UNDEFINED_ID)] = (mode >> 3) & 7
+        entries[(_ACL_OTHER, _ACL_UNDEFINED_ID)] = mode & 7
+    entries[(_ACL_GROUP, gid)] = perm
+    mask = 0
+    for (tag, _), p in entries.items():
+        if tag in (_ACL_USER, _ACL_GROUP_OBJ, _ACL_GROUP):
+            mask |= p
+    entries[(_ACL_MASK, _ACL_UNDEFINED_ID)] = mask
+    out = _st.pack("<I", 2)
+    for (tag, eid) in sorted(entries):
+        out += _st.pack("<HHI", tag, entries[(tag, eid)], eid)
+    return out
+
+
+def grant_device_group(path, gid):
+    """给宿主设备节点追加一条组读写 ACL（不改属主和原有权限）。"""
+    if not _char_device(path) or not os.path.realpath(path).startswith(DRI_DIR + "/"):
+        return False, f"{path} 不是 {DRI_DIR} 下的设备"
+    if shutil.which("setfacl"):
+        r = subprocess.run(["setfacl", "-m", f"g:{gid}:rw", path], capture_output=True, text=True, timeout=10)
+        if r.returncode == 0:
+            return True, ""
+        logger.warning("setfacl 失败，改用 xattr: %s", r.stderr.strip())
+    try:
+        try:
+            raw = os.getxattr(path, _ACL_XATTR)
+        except OSError as e:
+            if e.errno not in (errno.ENODATA, getattr(errno, "ENOATTR", errno.ENODATA)):
+                raise
+            raw = None
+        os.setxattr(path, _ACL_XATTR, acl_with_group(raw, stat.S_IMODE(os.stat(path).st_mode), gid))
+        return True, ""
+    except (OSError, ValueError) as e:
+        return False, f"设置 ACL 失败: {e}"
+
+
+def apply_container_gpu_acl(name):
+    """容器启用了核显时，给渲染节点加上该容器 render 组的访问权限。返回说明文字。"""
+    gpu = container_devices(name).get("gpu")
+    if not gpu:
+        return ""
+    path = posixpath.join(DRI_DIR, gpu)
+    group = container_group_gid(get_container_rootfs(name))
+    if not group:
+        msg = f"容器 {name} 里没有 render/video 组，无法授权 {gpu}"
+        logger.warning(msg)
+        return msg
+    owner = container_rootfs_owner(name)
+    gname, cgid = group
+    if owner.unprivileged and cgid >= owner.count:
+        return f"容器内 {gname} 组 gid {cgid} 超出映射范围"
+    host_gid = owner.gid + cgid if owner.unprivileged else cgid
+    ok, err = grant_device_group(path, host_gid)
+    if ok:
+        logger.info("已授权容器 %s 的 %s 组（宿主 gid %s）访问 %s", name, gname, host_gid, path)
+        return ""
+    logger.warning("授权容器 %s 访问 %s 失败: %s", name, path, err)
+    return err
+
+
+def apply_all_gpu_acls():
+    """后端启动时补齐所有启用核显的容器的 ACL（设备节点在宿主重启后会重建，ACL 随之丢失）。"""
+    try:
+        names = [n for n in os.listdir(LXC_PATH)
+                 if not n.startswith(".") and os.path.isfile(os.path.join(LXC_PATH, n, "config"))]
+    except OSError:
+        return
+    for n in names:
+        try:
+            apply_container_gpu_acl(n)
+        except Exception as e:
+            logger.warning("补齐容器 %s 的核显授权失败: %s", n, e)
 
 
 def minimal_container_config(name, rootfs_path, owner):
@@ -4636,12 +4945,14 @@ if HAS_AIOHTTP:
         if stop_to <= 0:
             stop_to = 180
         if action == "start":
+            await async_call(apply_container_gpu_acl, name)
             r = await async_run_lxc("start", ["-d", "-n", name], timeout=30)
         elif action == "stop":
             r = await async_run_lxc("stop", ["-n", name], timeout=stop_to)
         elif action == "restart":
             await async_run_lxc("stop", ["-n", name], timeout=stop_to)
             await asyncio.sleep(1)
+            await async_call(apply_container_gpu_acl, name)
             r = await async_run_lxc("start", ["-d", "-n", name], timeout=30)
         elif action == "freeze":
             r = await async_run_lxc("freeze", ["-n", name], timeout=10)
@@ -4956,6 +5267,33 @@ if HAS_AIOHTTP:
         if not set_lxc_autostart(name, val):
             return web.json_response({"success": False, "error": "写入 lxc.start.auto 失败"}, status=500)
         return web.json_response({"success": True, "message": f"自启动 {'开启' if val else '关闭'}"})
+
+    async def handle_system_devices(request):
+        """GET /api/system/devices — 宿主上可直通给容器的设备（TUN / FUSE / 核显渲染节点）"""
+        return web.json_response({"success": True, "data": await async_call(available_devices)})
+
+    async def handle_set_devices(request):
+        """PUT /api/lxc/{name}/devices — {"gpu": "renderD128"|"", "tun": bool, "fuse": bool}"""
+        name = request.match_info["name"]
+        if not validate_container_name(name):
+            return web.json_response({"success": False, "error": "容器名称格式无效"}, status=400)
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"success": False, "error": "无效的请求数据"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"success": False, "error": "无效的请求数据"}, status=400)
+        if not os.path.isfile(get_container_config_path(name)):
+            return web.json_response({"success": False, "error": "容器配置文件不存在"}, status=404)
+        ok, err, state = await async_call(set_container_devices, name, body)
+        if not ok:
+            return web.json_response({"success": False, "error": err}, status=400)
+        acl_msg = await async_call(apply_container_gpu_acl, name)
+        running = await async_call(_container_running, name)
+        msg = "已保存" + ("，重启容器后生效" if running else "")
+        if acl_msg:
+            msg += f"；注意：{acl_msg}"
+        return web.json_response({"success": True, "message": msg, "data": state, "restart_needed": running})
 
     async def handle_set_mac(request):
         name = request.match_info["name"]
@@ -6195,6 +6533,15 @@ if HAS_AIOHTTP:
                 fix_rootfs_owners(zfs_mount, owner, CREATE_WRITTEN_PATHS)
                 apply_written_modes(zfs_mount, CREATE_WRITTEN_PATHS)
 
+                # 6c. 设备直通（核显 / TUN / FUSE），启动前写好并授权
+                _devs = body.get("devices")
+                if isinstance(_devs, dict) and any(_devs.get(k) for k in ("gpu", "tun", "fuse")):
+                    _ok_d, _err_d, _ = set_container_devices(name, _devs)
+                    if not _ok_d:
+                        logger.warning("容器 %s 设备直通未生效: %s", name, _err_d)
+                    else:
+                        apply_container_gpu_acl(name)
+
                 # 7. 启动容器
                 lxc_start = run_lxc("start", ["-d", "-n", name], timeout=30)
                 if lxc_start["code"] != 0:
@@ -6734,6 +7081,8 @@ if HAS_AIOHTTP:
             ("PUT", "/api/lxc/{name}/description", handle_set_description),
             ("DELETE", "/api/lxc/{name}/description", handle_del_description),
             ("PUT", "/api/lxc/{name}/autostart", handle_set_autostart),
+            ("PUT", "/api/lxc/{name}/devices", handle_set_devices),
+            ("GET", "/api/system/devices", handle_system_devices),
             ("PUT", "/api/lxc/{name}/mac", handle_set_mac),
             ("PUT", "/api/lxc/{name}/order", handle_set_order),
             ("PUT", "/api/lxc/{name}/limits", handle_set_limits),
@@ -6854,6 +7203,10 @@ def main():
             ensure_lxcfs()
         except Exception as e:
             logger.warning("检查 lxcfs 失败: %s", e)
+        try:
+            apply_all_gpu_acls()
+        except Exception as e:
+            logger.warning("补齐核显授权失败: %s", e)
 
     if HAS_AIOHTTP:
         server_app = web.Application(middlewares=[admin_guard_middleware])

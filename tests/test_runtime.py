@@ -1605,5 +1605,91 @@ class UnprivilegedContainerTests(unittest.TestCase):
             self.assertIn(f"lxc.apparmor.profile = {expected}\n", cfg.read_text(encoding="utf-8"))
 
 
+class DevicePassthroughTests(unittest.TestCase):
+    """设备直通：核显 / TUN / FUSE 的配置读写与核显 ACL"""
+
+    DEVS = {"/dev/net/tun": (10, 200), "/dev/fuse": (10, 229), "/dev/dri/renderD128": (226, 128)}
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.cfg = self.root / "config"
+        self.cfg.write_text("lxc.uts.name = ct\nlxc.idmap = u 0 100000 65536\nlxc.idmap = g 0 100000 65536\n"
+                            "lxc.mount.entry = /vol1/data mnt/data none bind 0 0\n", encoding="utf-8")
+        st = SimpleNamespace(st_mode=stat.S_IFCHR | 0o666, st_gid=0)
+        for p in [patch.object(fnlxc, "_char_device", side_effect=lambda path: (*self.DEVS[path], st) if path in self.DEVS else None),
+                  patch.object(fnlxc, "get_container_config_path", return_value=str(self.cfg)),
+                  patch.object(fnlxc.logger, "disabled", True)]:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_enable_writes_marked_lines_and_keeps_other_config(self):
+        ok, err, state = fnlxc.set_container_devices("ct", {"gpu": "renderD128", "tun": True, "fuse": False})
+        self.assertTrue(ok, err)
+        self.assertEqual(state, {"gpu": "renderD128", "tun": True, "fuse": False})
+        text = self.cfg.read_text(encoding="utf-8")
+        self.assertIn("lxc.cgroup2.devices.allow = c 10:200 rwm\n", text)
+        self.assertIn("lxc.mount.entry = /dev/net/tun dev/net/tun none bind,optional,create=file\n", text)
+        self.assertIn("lxc.cgroup2.devices.allow = c 226:128 rwm\n", text)
+        self.assertIn("lxc.mount.entry = /dev/dri/renderD128 dev/dri/renderD128 none bind,optional,create=file\n", text)
+        self.assertIn("lxc.mount.entry = /vol1/data mnt/data none bind 0 0\n", text)
+        self.assertNotIn("/dev/fuse", text)
+
+    def test_disable_removes_only_device_lines_and_is_idempotent(self):
+        fnlxc.set_container_devices("ct", {"gpu": "renderD128", "tun": True, "fuse": True})
+        fnlxc.set_container_devices("ct", {"gpu": "renderD128", "tun": True, "fuse": True})
+        text = self.cfg.read_text(encoding="utf-8")
+        self.assertEqual(text.count("/dev/net/tun dev/net/tun"), 1)
+        ok, _, state = fnlxc.set_container_devices("ct", {"gpu": "", "tun": False, "fuse": False})
+        self.assertTrue(ok)
+        self.assertEqual(state, {"gpu": "", "tun": False, "fuse": False})
+        text = self.cfg.read_text(encoding="utf-8")
+        self.assertNotIn("fnlxc-device", text)
+        self.assertNotIn("devices.allow", text)
+        self.assertIn("lxc.mount.entry = /vol1/data mnt/data none bind 0 0\n", text)
+        self.assertIn("lxc.idmap = g 0 100000 65536\n", text)
+
+    def test_unknown_or_missing_devices_are_rejected(self):
+        before = self.cfg.read_text(encoding="utf-8")
+        for wanted in ({"gpu": "../../etc/passwd"}, {"gpu": "renderD129"}):
+            ok, err, _ = fnlxc.set_container_devices("ct", wanted)
+            self.assertFalse(ok)
+        self.assertEqual(self.cfg.read_text(encoding="utf-8"), before)
+
+    def test_manual_mount_entry_is_recognised(self):
+        state = fnlxc.container_devices_from_lines(["lxc.mount.entry = /dev/fuse dev/fuse none bind,create=file\n"])
+        self.assertEqual(state, {"gpu": "", "tun": False, "fuse": True})
+
+    def test_acl_adds_group_entry_and_mask(self):
+        import struct as st
+        raw = fnlxc.acl_with_group(None, 0o660, 100993)
+
+        def entries(b):
+            return [st.unpack_from("<HHI", b, o) for o in range(4, len(b), 8)]
+        e = entries(raw)
+        U = 0xFFFFFFFF
+        self.assertEqual(e, [(0x01, 6, U), (0x04, 6, U), (0x08, 6, 100993), (0x10, 6, U), (0x20, 0, U)])
+        # 再加一个组：保留原有条目
+        e2 = entries(fnlxc.acl_with_group(raw, 0o660, 100044))
+        self.assertIn((0x08, 6, 100993), e2)
+        self.assertIn((0x08, 6, 100044), e2)
+
+    def test_gpu_acl_uses_container_render_gid_shifted(self):
+        rootfs = self.root / "rootfs"
+        (rootfs / "etc").mkdir(parents=True)
+        (rootfs / "etc" / "group").write_text("root:x:0:\nvideo:x:44:\nrender:x:993:\n", encoding="utf-8")
+        fnlxc.set_container_devices("ct", {"gpu": "renderD128"})
+        with patch.object(fnlxc, "get_container_rootfs", return_value=str(rootfs)), \
+                patch.object(fnlxc, "grant_device_group", return_value=(True, "")) as grant:
+            self.assertEqual(fnlxc.apply_container_gpu_acl("ct"), "")
+        grant.assert_called_once_with("/dev/dri/renderD128", 100000 + 993)
+
+    def test_gpu_acl_skipped_when_not_enabled(self):
+        with patch.object(fnlxc, "grant_device_group") as grant:
+            self.assertEqual(fnlxc.apply_container_gpu_acl("ct"), "")
+        grant.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

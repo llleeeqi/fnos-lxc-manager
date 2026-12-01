@@ -18,7 +18,7 @@
   }
 })();
 </script>
-<link rel="stylesheet" href="/app/lxcmanager/style.css?v=150">
+<link rel="stylesheet" href="/app/lxcmanager/style.css?v=151">
 <link rel="icon" href="/app/lxcmanager/assets/ICON-64.PNG" type="image/png">
 </head>
 <body>
@@ -238,10 +238,13 @@
             <div class="form-group">
               <label>无特权容器</label>
               <label class="toggle"><input type="checkbox" id="cl-unprivileged"><span class="toggle-slider"></span></label>
-              <div class="help-text">容器内的 root 映射为宿主上的普通 UID/GID。LXC 为容器生成独立的 AppArmor 配置，默认不开启嵌套。请在创建时选择权限模式。</div>
+              <div class="help-text">容器内的 root 映射为宿主上的普通 UID/GID，即使被攻破也拿不到宿主 root。LXC 为容器生成独立的 AppArmor 配置，并开启嵌套（新版 systemd 需要）。请在创建时选择权限模式。</div>
             </div>
             <div class="form-group"></div>
           </div>
+
+          <h3 class="form-section-title">设备直通</h3>
+          <div id="cl-devices" class="meta-edit-group"><div class="help-text">正在检测宿主设备…</div></div>
 
           <h3 class="form-section-title">资源</h3>
           <div class="form-row">
@@ -529,6 +532,6 @@
   </div>
 </div>
 
-<script src="/app/lxcmanager/app.js?v=150"></script>
+<script src="/app/lxcmanager/app.js?v=151"></script>
 </body>
 </html>
