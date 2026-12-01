@@ -89,7 +89,7 @@ APP_ROOT = os.path.normpath(os.environ.get("TRIM_APPDEST", os.path.join(os.path.
 UI_DIR = os.path.join(APP_ROOT, "ui")
 
 # 版本号：build.sh 把 manifest 的 version 写进 app/.version，优先读它；常量只是兜底
-APP_VERSION_FALLBACK = "2.7.7"
+APP_VERSION_FALLBACK = "2.7.8"
 
 
 def _read_app_version():
@@ -2356,11 +2356,117 @@ def regenerate_ssh_host_keys(rootfs, owner):
     for f in glob.glob(os.path.join(ssh_dir, "ssh_host_*")):
         try:
             owner.fix(f)
-            if not f.endswith(".pub"):
-                os.chmod(f, 0o600)
+            # trimacl 卷上新建文件不按请求的权限位创建，必须显式 chmod
+            os.chmod(f, 0o644 if f.endswith(".pub") else 0o600)
         except OSError as e:
             logger.warning("设置主机密钥 %s 属主失败: %s", f, e)
     return True
+
+
+# 创建流程里由宿主写入 rootfs 的文件应有的权限位。fnOS 的 btrfs 卷以 trimacl 挂载，
+# 新建文件忽略请求的权限位、继承上级目录，所以写完要显式 chmod。
+WRITTEN_FILE_MODES = {
+    "etc/resolv.conf": 0o644,
+    "etc/hostname": 0o644,
+    "etc/hosts": 0o644,
+    "etc/network/interfaces": 0o644,
+    "etc/network/interfaces.d/eth0": 0o644,
+    "etc/netplan/01-netcfg.yaml": 0o600,
+    "etc/ssh/sshd_config": 0o644,
+    "etc/shadow": 0o640,
+    "root/.ssh": 0o700,
+    "root/.ssh/authorized_keys": 0o600,
+}
+
+
+def apply_written_modes(rootfs, rel_paths):
+    """给宿主写入 rootfs 的文件设定权限位（不跟随符号链接，不存在的跳过）。"""
+    for rel in rel_paths:
+        parts = [p for p in rel.split("/") if p]
+        # 先处理上级目录（如 root/.ssh），再处理文件本身
+        for i in range(1, len(parts) + 1):
+            sub = "/".join(parts[:i])
+            mode = WRITTEN_FILE_MODES.get(sub)
+            if mode is None:
+                continue
+            path = os.path.join(rootfs, *parts[:i])
+            if not os.path.lexists(path) or os.path.islink(path):
+                break
+            try:
+                if stat.S_IMODE(os.lstat(path).st_mode) != mode:
+                    os.chmod(path, mode)
+            except OSError as e:
+                logger.warning("设置 %s 权限失败: %s", path, e)
+
+
+def _decompress_cmd(path):
+    p = path.lower()
+    if p.endswith((".tar.zst", ".tzst")):
+        return ["zstd", "-dc", "--", path]
+    if p.endswith((".tar.xz", ".txz")):
+        return ["xz", "-dc", "--", path]
+    if p.endswith((".tar.gz", ".tgz")):
+        return ["gzip", "-dc", "--", path]
+    if p.endswith((".tar.bz2", ".tbz2")):
+        return ["bzip2", "-dc", "--", path]
+    return None
+
+
+def restore_template_modes(template_path, rootfs, timeout=600):
+    """按模板记录的权限位逐个 chmod 解压出的文件和目录。
+
+    fnOS 的 btrfs 卷以 trimacl 挂载：新建文件不按请求的权限位创建，而是继承上级目录。
+    tar 以为权限已经对了就不再 chmod，于是 /root、SSH 私钥这类 0700/0600 的文件会变成 0755，
+    之后在其中新建的文件也继承 0755、对所有用户可读。显式 chmod 在 trimacl 上是生效的。
+    只改权限位，不改属主；跳过符号链接、硬链接和 /dev。返回 (ok, 修改的条目数)。
+    """
+    import tarfile
+    root = os.path.realpath(rootfs)
+    cmd = _decompress_cmd(template_path)
+    proc = None
+    changed = 0
+    deadline = time.monotonic() + timeout
+    try:
+        if cmd:
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            src = proc.stdout
+        else:
+            src = open(template_path, "rb")
+        with src, tarfile.open(fileobj=src, mode="r|") as tar:
+            for m in tar:
+                if time.monotonic() > deadline:
+                    raise TimeoutError("恢复模板权限超时")
+                if not (m.isfile() or m.isdir()):
+                    continue
+                name = posixpath.normpath(m.name)
+                if name == ".":
+                    target = root
+                elif name.startswith(("/", "../")) or name == ".." or name == "dev" or name.startswith("dev/"):
+                    continue
+                else:
+                    target = os.path.join(root, name)
+                # 路径中任何一级是符号链接都跳过，避免改到 rootfs 之外
+                if os.path.realpath(target) != os.path.abspath(target):
+                    continue
+                try:
+                    st = os.lstat(target)
+                except FileNotFoundError:
+                    continue
+                want = m.mode & 0o7777
+                if stat.S_IMODE(st.st_mode) != want:
+                    os.chmod(target, want)
+                    changed += 1
+        if proc:
+            proc.wait(timeout=60)
+            if proc.returncode != 0:
+                return False, changed
+        return True, changed
+    except Exception as e:
+        logger.warning("恢复模板权限失败: %s", e)
+        return False, changed
+    finally:
+        if proc and proc.poll() is None:
+            proc.kill()
 
 
 def minimal_container_config(name, rootfs_path, owner):
@@ -3914,6 +4020,7 @@ def write_container_network_config(name):
 
         logger.info("已写入容器 %s 的 DHCP 网络配置", name)
         fix_rootfs_owners(rootfs_path, container_rootfs_owner(name), NETWORK_WRITTEN_PATHS)
+        apply_written_modes(rootfs_path, NETWORK_WRITTEN_PATHS)
 
         # 3. 尝试应用（仅在容器运行时有效）
         pid_path = os.path.join(LXC_PATH, name, "rootfs", "..")  # just for path check
@@ -5900,6 +6007,10 @@ if HAS_AIOHTTP:
                     with tarfile.open(template_path, "r:*") as tar:
                         tar.extractall(path=zfs_mount)
 
+                # 3b. trimacl 卷上 tar 写出的权限位不可靠（0600 会变 0755），按模板逐个改回
+                _ok_m, _n_m = restore_template_modes(template_path, zfs_mount)
+                logger.info("容器 %s 恢复模板权限: ok=%s 修改 %s 项", name, _ok_m, _n_m)
+
                 # 4. 写入 LXC config（dir 后端指向子卷）
                 # 网络部分统一交给 write_container_network_config_by_type 处理，
                 # 避免这里再拼一份 macvlan/veth 逻辑（早期两处不一致导致桥接不通）。
@@ -6082,6 +6193,7 @@ if HAS_AIOHTTP:
                 # 6b. 无特权容器：上面以宿主 root 身份新建的文件在容器里属于 nobody，
                 #     sshd 会因此拒绝 authorized_keys，容器内 root 也改不了这些文件
                 fix_rootfs_owners(zfs_mount, owner, CREATE_WRITTEN_PATHS)
+                apply_written_modes(zfs_mount, CREATE_WRITTEN_PATHS)
 
                 # 7. 启动容器
                 lxc_start = run_lxc("start", ["-d", "-n", name], timeout=30)

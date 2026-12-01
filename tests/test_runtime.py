@@ -1495,7 +1495,67 @@ class UnprivilegedContainerTests(unittest.TestCase):
         self.assertFalse((ssh / "ssh_host_rsa_key").exists())
         self.assertTrue((ssh / "sshd_config").exists())
         self.assertEqual(sorted(fixed), ["ssh_host_ed25519_key", "ssh_host_ed25519_key.pub"])
-        self.assertEqual(modes, {"ssh_host_ed25519_key": 0o600})
+        self.assertEqual(modes, {"ssh_host_ed25519_key": 0o600, "ssh_host_ed25519_key.pub": 0o644})
+
+    def _make_tar(self, entries):
+        import io, tarfile
+        path = self.root / "tpl.tar"
+        with tarfile.open(path, "w") as tar:
+            for name, kind, mode in entries:
+                info = tarfile.TarInfo(name)
+                info.mode = mode
+                if kind == "dir":
+                    info.type = tarfile.DIRTYPE
+                    tar.addfile(info)
+                elif kind == "sym":
+                    info.type = tarfile.SYMTYPE
+                    info.linkname = "/etc"
+                    tar.addfile(info)
+                else:
+                    tar.addfile(info, io.BytesIO(b""))
+        return path
+
+    def test_template_modes_are_reapplied_after_extraction(self):
+        tpl = self._make_tar([
+            ("./", "dir", 0o755), ("./root", "dir", 0o700),
+            ("./etc/ssh/ssh_host_ed25519_key", "file", 0o600),
+            ("./usr/bin/su", "file", 0o4755), ("./link", "sym", 0o777),
+            ("./dev/null", "file", 0o666), ("../escape", "file", 0o600),
+            ("./missing", "file", 0o600),
+        ])
+        rootfs = self.root / "rootfs"
+        for d in ("root", "etc/ssh", "usr/bin", "dev"):
+            (rootfs / d).mkdir(parents=True, exist_ok=True)
+        for f in ("etc/ssh/ssh_host_ed25519_key", "usr/bin/su", "dev/null"):
+            (rootfs / f).write_text("", encoding="utf-8")
+        calls = {}
+        real_lstat = os.lstat
+
+        def lstat(p):
+            real_lstat(p)  # 不存在时照常抛 FileNotFoundError
+            return SimpleNamespace(st_mode=stat.S_IFREG | 0o755)  # 模拟 trimacl：全部是 0755
+        with patch.object(fnlxc.os, "lstat", side_effect=lstat), \
+                patch.object(fnlxc.os, "chmod", side_effect=lambda p, m: calls.__setitem__(os.path.relpath(p, rootfs), m)):
+            ok, n = fnlxc.restore_template_modes(str(tpl), str(rootfs))
+        self.assertTrue(ok)
+        self.assertEqual(calls, {"root": 0o700,
+                                 os.path.join("etc", "ssh", "ssh_host_ed25519_key"): 0o600,
+                                 os.path.join("usr", "bin", "su"): 0o4755})
+        self.assertEqual(n, 3)
+
+    def test_written_files_get_explicit_modes_parent_first(self):
+        rootfs = self.root / "rootfs"
+        (rootfs / "root" / ".ssh").mkdir(parents=True)
+        (rootfs / "root" / ".ssh" / "authorized_keys").write_text("k", encoding="utf-8")
+        (rootfs / "etc").mkdir()
+        (rootfs / "etc" / "resolv.conf").write_text("", encoding="utf-8")
+        calls = []
+        with patch.object(fnlxc.os, "lstat", return_value=SimpleNamespace(st_mode=stat.S_IFREG | 0o755)), \
+                patch.object(fnlxc.os, "chmod", side_effect=lambda p, m: calls.append((os.path.relpath(p, rootfs), m))):
+            fnlxc.apply_written_modes(str(rootfs), ["root/.ssh/authorized_keys", "etc/resolv.conf", "etc/missing"])
+        self.assertEqual(calls, [(os.path.join("root", ".ssh"), 0o700),
+                                 (os.path.join("root", ".ssh", "authorized_keys"), 0o600),
+                                 (os.path.join("etc", "resolv.conf"), 0o644)])
 
     def test_after_create_keeps_generated_profile_for_unprivileged(self):
         cfg = self.root / "config"
