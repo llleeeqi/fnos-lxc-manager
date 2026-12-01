@@ -1354,5 +1354,139 @@ class AdminGuardTests(unittest.TestCase):
         self.assertIn("chmod 660", main_sh)
 
 
+class UnprivilegedContainerTests(unittest.TestCase):
+    """无特权容器：subid 段分配、模板解压、宿主写入文件的属主、克隆/恢复保持无特权"""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+
+    def test_existing_root_range_is_reused_without_writing(self):
+        f = self.root / "subuid"
+        f.write_text("llleeeqi:100000:65536\nroot:362144:65536\n", encoding="utf-8")
+        self.assertEqual(fnlxc.ensure_root_subid(str(f)), 362144)
+        self.assertEqual(f.read_text(encoding="utf-8"), "llleeeqi:100000:65536\nroot:362144:65536\n")
+
+    def test_missing_root_range_is_appended_after_all_ranges(self):
+        f = self.root / "subuid"
+        f.write_text("a:100000:65536\nb:300000:65536\nroot:50000:1000", encoding="utf-8")
+        self.assertEqual(fnlxc.ensure_root_subid(str(f)), 365536)
+        self.assertEqual(f.read_text(encoding="utf-8").splitlines()[-1], "root:365536:65536")
+        self.assertEqual(fnlxc.ensure_root_subid(str(f)), 365536)
+        self.assertEqual(f.read_text(encoding="utf-8").count("root:365536"), 1)
+
+    def test_missing_file_gets_default_range(self):
+        f = self.root / "subgid"
+        self.assertEqual(fnlxc.ensure_root_subid(str(f)), 100000)
+        self.assertEqual(f.read_text(encoding="utf-8"), "root:100000:65536\n")
+
+    def test_owner_parsed_from_config_and_privileged_default(self):
+        cfg = "lxc.idmap = u 0 362144 65536\nlxc.idmap = g 0 400000 65536\n"
+        self.assertEqual(fnlxc.owner_from_config_text(cfg), fnlxc.RootfsOwner(362144, 400000))
+        self.assertFalse(fnlxc.owner_from_config_text("lxc.apparmor.profile = unconfined\n").unprivileged)
+
+    def test_minimal_config_keeps_unprivileged_mapping(self):
+        text = fnlxc.minimal_container_config("ct", "/r", fnlxc.RootfsOwner(362144, 362144))
+        self.assertIn("lxc.idmap = u 0 362144 65536\n", text)
+        self.assertIn("lxc.idmap = g 0 362144 65536\n", text)
+        self.assertIn("lxc.apparmor.profile = generated\n", text)
+        self.assertNotIn("unconfined", text)
+        priv = fnlxc.minimal_container_config("ct", "/r", fnlxc.RootfsOwner())
+        self.assertIn("lxc.apparmor.profile = unconfined\n", priv)
+        self.assertNotIn("lxc.idmap", priv)
+
+    def test_owner_from_rootfs_detects_shifted_root(self):
+        st = lambda uid, gid: SimpleNamespace(st_uid=uid, st_gid=gid)
+        with patch.object(fnlxc.os, "stat", return_value=st(362144, 362144)):
+            self.assertEqual(fnlxc.owner_from_rootfs("/r"), fnlxc.RootfsOwner(362144, 362144))
+        with patch.object(fnlxc.os, "stat", return_value=st(0, 0)):
+            self.assertFalse(fnlxc.owner_from_rootfs("/r").unprivileged)
+        with patch.object(fnlxc.os, "stat", return_value=st(1000, 1000)):
+            self.assertFalse(fnlxc.owner_from_rootfs("/r").unprivileged)
+
+    def test_fix_changes_only_unmapped_ids(self):
+        owner = fnlxc.RootfsOwner(362144, 362144)
+        cases = [((0, 0), (362144, 362144)),              # 宿主 root 写入 → 容器 root
+                 ((362144 + 33, 0), (362144 + 33, 362144)),  # 容器内 www-data 保留
+                 ((362144 + 33, 362144 + 42), None)]       # 全部在范围内 → 不改
+        for (uid, gid), expected in cases:
+            with patch.object(fnlxc.os, "lstat", return_value=SimpleNamespace(st_uid=uid, st_gid=gid)), \
+                    patch.object(fnlxc.os, "chown", create=True) as chown:
+                self.assertEqual(owner.fix("/p"), expected is not None)
+            if expected:
+                chown.assert_called_once_with("/p", *expected, follow_symlinks=False)
+            else:
+                chown.assert_not_called()
+
+    def test_fix_rootfs_owners_walks_new_parents_and_skips_privileged(self):
+        rootfs = self.root / "rootfs"
+        (rootfs / "root" / ".ssh").mkdir(parents=True)
+        (rootfs / "root" / ".ssh" / "authorized_keys").write_text("k", encoding="utf-8")
+        fixed = []
+        owner = fnlxc.RootfsOwner(362144, 362144)
+        with patch.object(fnlxc.RootfsOwner, "fix", lambda self, p: fixed.append(p)):
+            fnlxc.fix_rootfs_owners(str(rootfs), owner, ["root/.ssh/authorized_keys", "etc/missing"])
+            self.assertEqual([os.path.relpath(p, rootfs) for p in fixed],
+                             ["root", os.path.join("root", ".ssh"), os.path.join("root", ".ssh", "authorized_keys")])
+            fixed.clear()
+            fnlxc.fix_rootfs_owners(str(rootfs), fnlxc.RootfsOwner(), ["root/.ssh/authorized_keys"])
+            self.assertEqual(fixed, [])
+
+    def test_template_extracted_inside_user_namespace(self):
+        tpl = self.root / "debian-13-standard_13.1-2_amd64.tar.zst"
+        tpl.write_bytes(b"tar")
+        rootfs = self.root / "rootfs"
+        rootfs.mkdir()
+        owner = fnlxc.RootfsOwner(362144, 400000)
+        seen = {}
+
+        def run(cmd, stdin=None, cwd=None, **kw):
+            seen.update(cmd=cmd, cwd=cwd, data=stdin.read())
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        with patch.object(fnlxc.shutil, "which", return_value="/usr/bin/lxc-usernsexec"), \
+                patch.object(fnlxc.os, "chown", create=True) as chown, \
+                patch.object(fnlxc.subprocess, "run", side_effect=run):
+            self.assertEqual(fnlxc.extract_template_unprivileged(str(tpl), str(rootfs), owner), (True, ""))
+        chown.assert_called_once_with(str(rootfs), 362144, 400000)
+        cmd = seen["cmd"]
+        self.assertEqual(cmd[:6], ["/usr/bin/lxc-usernsexec", "-m", "u:0:362144:65536", "-m", "g:0:400000:65536", "--"])
+        self.assertIn("--zstd", cmd)
+        self.assertIn("--numeric-owner", cmd)
+        self.assertIn("--xattrs-include=security.capability", cmd)
+        self.assertIn("--exclude=./dev/*", cmd)
+        self.assertEqual(cmd[-2:], ["-f", "-"])
+        self.assertNotIn("-C", cmd)
+        self.assertEqual((seen["cwd"], seen["data"]), (str(rootfs), b"tar"))
+
+    def test_extraction_refuses_without_usernsexec_and_reports_tar_error(self):
+        owner = fnlxc.RootfsOwner(362144, 362144)
+        with patch.object(fnlxc.shutil, "which", return_value=None):
+            ok, msg = fnlxc.extract_template_unprivileged("/t.tar.xz", "/r", owner)
+        self.assertFalse(ok)
+        self.assertIn("lxc-usernsexec", msg)
+        tpl = self.root / "t.tar.xz"
+        tpl.write_bytes(b"x")
+        fail = subprocess.CompletedProcess([], 2, "", "tar: Cannot open: Permission denied")
+        with patch.object(fnlxc.shutil, "which", return_value="/usr/bin/lxc-usernsexec"), \
+                patch.object(fnlxc.os, "chown", create=True), \
+                patch.object(fnlxc.subprocess, "run", return_value=fail):
+            ok, msg = fnlxc.extract_template_unprivileged(str(tpl), str(self.root), owner)
+        self.assertFalse(ok)
+        self.assertIn("Permission denied", msg)
+
+    def test_after_create_keeps_generated_profile_for_unprivileged(self):
+        cfg = self.root / "config"
+        for text, expected in (("lxc.idmap = u 0 362144 65536\nlxc.apparmor.profile = generated\n", "generated"),
+                               ("lxc.apparmor.profile = generated\n", "unconfined")):
+            cfg.write_text(text, encoding="utf-8")
+            with patch.object(fnlxc, "get_container_config_path", return_value=str(cfg)), \
+                    patch.object(fnlxc, "ensure_lxc_symlink"), \
+                    patch.object(fnlxc, "write_container_network_config_by_type"), \
+                    patch.object(fnlxc, "write_container_network_config"):
+                fnlxc._after_create("ct")
+            self.assertIn(f"lxc.apparmor.profile = {expected}\n", cfg.read_text(encoding="utf-8"))
+
+
 if __name__ == "__main__":
     unittest.main()

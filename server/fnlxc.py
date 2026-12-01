@@ -89,7 +89,7 @@ APP_ROOT = os.path.normpath(os.environ.get("TRIM_APPDEST", os.path.join(os.path.
 UI_DIR = os.path.join(APP_ROOT, "ui")
 
 # 版本号：build.sh 把 manifest 的 version 写进 app/.version，优先读它；常量只是兜底
-APP_VERSION_FALLBACK = "2.7.5"
+APP_VERSION_FALLBACK = "2.7.6"
 
 
 def _read_app_version():
@@ -2143,18 +2143,240 @@ def is_ovs_bridge(iface):
         return False
 
 
-def root_subid_start():
-    """读 /etc/subuid 里 root 的映射起点；飞牛默认不给 root 分配，安装时由
-    cmd/install_callback 的 ensure_root_subid 补上。取不到时退回 100000。"""
+# ── 无特权容器：uid/gid 映射 ─────────────────────────────
+# 容器内 uid/gid 0..65535 映射到宿主上 root 的 subid 段。容器内 root 在宿主上
+# 对应映射段的起点（例如 362144），下文统称「容器 root 的宿主 uid/gid」。
+SUBID_COUNT = 65536
+SUBUID_FILE = "/etc/subuid"
+SUBGID_FILE = "/etc/subgid"
+
+
+def _read_subid_ranges(path):
+    """解析 /etc/subuid 格式的文件，返回 [(owner, start, count)]；文件不存在时返回 []。"""
     try:
-        with open("/etc/subuid", encoding="utf-8") as f:
-            for line in f:
-                parts = line.strip().split(":")
-                if len(parts) >= 3 and parts[0] == "root":
-                    return int(parts[1])
-    except Exception:
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+    except FileNotFoundError:
+        return []
+    rows = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split(":")
+        if len(parts) < 3:
+            continue
+        try:
+            start, count = int(parts[1]), int(parts[2])
+        except ValueError:
+            continue
+        if start >= 0 and count > 0:
+            rows.append((parts[0], start, count))
+    return rows
+
+
+def ensure_root_subid(path, count=SUBID_COUNT):
+    """返回 root 在 path（/etc/subuid 或 /etc/subgid）中的映射起点。
+
+    飞牛默认只给普通用户分配 subid，root 没有。没有足够大的 root 段时，接在现有
+    全部分配之后追加一段，保证不与任何已有范围重叠。只追加一行，不改动其他内容。
+    """
+    rows = _read_subid_ranges(path)
+    for owner, start, n in rows:
+        if owner in ("root", "0") and n >= count:
+            return start
+    start = max([100000] + [s + n for _, s, n in rows])
+    prefix = ""
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+        if data and not data.endswith(b"\n"):
+            prefix = "\n"
+    except FileNotFoundError:
         pass
-    return 100000
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(f"{prefix}root:{start}:{count}\n")
+    logger.info("已为 root 分配 subid 段 %s:%s → %s", start, count, path)
+    return start
+
+
+class RootfsOwner:
+    """容器 root 在宿主上对应的 uid/gid；特权容器为 0/0。"""
+
+    __slots__ = ("uid", "gid", "count")
+
+    def __init__(self, uid=0, gid=0, count=SUBID_COUNT):
+        self.uid, self.gid, self.count = int(uid), int(gid), int(count)
+
+    @property
+    def unprivileged(self):
+        return self.uid > 0 or self.gid > 0
+
+    def __eq__(self, other):
+        return isinstance(other, RootfsOwner) and \
+            (self.uid, self.gid, self.count) == (other.uid, other.gid, other.count)
+
+    def __repr__(self):
+        return f"RootfsOwner(uid={self.uid}, gid={self.gid}, count={self.count})"
+
+    def fix(self, path):
+        """宿主 root 写进 rootfs 的文件在容器里会显示为 nobody。把映射范围外的
+        属主改成容器 root，范围内的属主（容器内的其他用户）保持不变。不跟随符号链接。"""
+        if not self.unprivileged:
+            return False
+        st = os.lstat(path)
+        uid = st.st_uid if self.uid <= st.st_uid < self.uid + self.count else self.uid
+        gid = st.st_gid if self.gid <= st.st_gid < self.gid + self.count else self.gid
+        if (uid, gid) == (st.st_uid, st.st_gid):
+            return False
+        os.chown(path, uid, gid, follow_symlinks=False)
+        return True
+
+
+def unprivileged_owner():
+    """新建无特权容器使用的映射：root 的 subuid/subgid 段（缺失时补上）。"""
+    return RootfsOwner(ensure_root_subid(SUBUID_FILE), ensure_root_subid(SUBGID_FILE))
+
+
+def owner_from_config_text(text):
+    """从 LXC config 的 lxc.idmap 读出容器 root 的宿主 uid/gid；没有 idmap 即特权容器。"""
+    uid = gid = 0
+    count = SUBID_COUNT
+    for line in text.splitlines():
+        key, sep, value = line.partition("=")
+        if not sep or key.strip() not in ("lxc.idmap", "lxc.id_map"):
+            continue
+        parts = value.split()
+        if len(parts) != 4 or parts[1] != "0":
+            continue
+        try:
+            host, n = int(parts[2]), int(parts[3])
+        except ValueError:
+            continue
+        if parts[0] == "u":
+            uid, count = host, n
+        elif parts[0] == "g":
+            gid = host
+    return RootfsOwner(uid, gid, count)
+
+
+def container_rootfs_owner(name):
+    try:
+        with open(get_container_config_path(name), encoding="utf-8") as f:
+            return owner_from_config_text(f.read())
+    except OSError:
+        return RootfsOwner()
+
+
+def owner_from_rootfs(rootfs):
+    """按 rootfs 根目录的属主推断映射：btrfs 快照、克隆和 send/receive 都会保留
+    平移后的属主。属主小于 65536 时视为特权容器（rootfs 根目录本应属于 root）。"""
+    st = os.stat(rootfs)
+    if st.st_uid < SUBID_COUNT:
+        return RootfsOwner()
+    gid = st.st_gid if st.st_gid >= SUBID_COUNT else st.st_uid
+    return RootfsOwner(st.st_uid, gid)
+
+
+def fix_rootfs_owners(rootfs, owner, rel_paths):
+    """修正宿主 root 写入 rootfs 的文件及其新建上级目录的属主（仅无特权容器）。
+
+    rel_paths 为相对 rootfs 的路径；不存在的跳过，遇到符号链接只改链接本身、不再往下走。
+    """
+    if not owner.unprivileged:
+        return
+    for rel in rel_paths:
+        cur = rootfs
+        for part in [p for p in rel.split("/") if p]:
+            cur = os.path.join(cur, part)
+            if not os.path.lexists(cur):
+                break
+            try:
+                owner.fix(cur)
+            except OSError as e:
+                logger.warning("修正 %s 属主失败: %s", cur, e)
+            if os.path.islink(cur):
+                break
+
+
+NETWORK_WRITTEN_PATHS = (
+    "etc/netplan/01-netcfg.yaml",
+    "etc/network/interfaces.d/eth0",
+    "etc/network/interfaces",
+)
+# 从模板创建时由宿主写入 rootfs 的全部文件（含 NETWORK_WRITTEN_PATHS）
+CREATE_WRITTEN_PATHS = NETWORK_WRITTEN_PATHS + (
+    "etc/resolv.conf",
+    "etc/hostname",
+    "etc/hosts",
+    "etc/shadow",
+    "etc/ssh/sshd_config",
+    "root/.ssh/authorized_keys",
+)
+
+
+def unprivileged_config_lines(owner):
+    # The legacy cgns profile can deny mounts used by modern systemd's
+    # generator sandbox (lxc/lxc#4402). Keep AppArmor confinement via
+    # LXC's per-container generated profile.
+    return (
+        f"lxc.idmap = u 0 {owner.uid} {owner.count}\n"
+        f"lxc.idmap = g 0 {owner.gid} {owner.count}\n"
+        "lxc.mount.auto = proc:rw sys:ro cgroup:rw\n"
+        "lxc.apparmor.profile = generated\n"
+    )
+
+
+def minimal_container_config(name, rootfs_path, owner):
+    """克隆 / 从快照创建 / 从备份创建时写入的最简 config；无特权源容器保持无特权。"""
+    text = (
+        "lxc.include = /usr/share/lxc/config/common.conf\n"
+        "lxc.arch = linux64\n"
+        f"lxc.rootfs.path = dir:{rootfs_path}\n"
+        f"lxc.uts.name = {name}\n"
+    )
+    if owner.unprivileged:
+        return text + unprivileged_config_lines(owner)
+    return text + "lxc.apparmor.profile = unconfined\nlxc.apparmor.allow_nesting = 1\n"
+
+
+def _tar_compress_option(path):
+    p = path.lower()
+    if p.endswith((".tar.zst", ".tzst")):
+        return ["--zstd"]
+    if p.endswith((".tar.xz", ".txz")):
+        return ["-J"]
+    if p.endswith((".tar.gz", ".tgz")):
+        return ["-z"]
+    if p.endswith((".tar.bz2", ".tbz2")):
+        return ["-j"]
+    return []
+
+
+def extract_template_unprivileged(template_path, rootfs, owner, timeout=600):
+    """在容器的用户命名空间里解压模板（同 PVE 的做法）。
+
+    tar 以「容器内 root」身份运行，文件属主自动落在映射段内，setuid/setgid 位和
+    file capabilities 原样保留；不像 chown -R 那样把属主压成一个、并清掉特殊权限位。
+    模板由本进程打开后从 stdin 传入，tar 的工作目录也由本进程先进入，因此不要求映射后的
+    uid 能访问模板目录或 rootfs 的上级目录。/dev 下的设备节点交给 LXC 的 autodev 处理。
+    """
+    exe = shutil.which("lxc-usernsexec")
+    if not exe:
+        return False, "缺少 lxc-usernsexec（lxc 软件包自带），无法创建无特权容器"
+    os.chown(rootfs, owner.uid, owner.gid)
+    cmd = [
+        exe, "-m", f"u:0:{owner.uid}:{owner.count}", "-m", f"g:0:{owner.gid}:{owner.count}", "--",
+        "tar", "-x", "-p", "--numeric-owner", *_tar_compress_option(template_path),
+        "--xattrs", "--xattrs-include=user.*", "--xattrs-include=security.capability",
+        "--warning=no-xattr-write", "--anchored", "--exclude=./dev/*", "--exclude=dev/*",
+        "-f", "-",
+    ]
+    with open(template_path, "rb") as src:
+        r = subprocess.run(cmd, stdin=src, cwd=rootfs, capture_output=True, text=True, timeout=timeout)
+    if r.returncode != 0:
+        return False, f"解压模板失败: {(r.stderr or r.stdout).strip()[-300:]}"
+    return True, ""
 
 
 def _net_params_from_body(body):
@@ -2453,9 +2675,14 @@ def _after_create(name, network_type="bridge", ipv4=None, gateway=None,
     # AppArmor 修复
     config_path = get_container_config_path(name)
     try:
+        lines = None
         if os.path.isfile(config_path):
             with open(config_path) as f:
                 lines = f.readlines()
+            if any(l.strip().startswith(("lxc.idmap", "lxc.id_map")) for l in lines):
+                # 无特权容器保留自己的 AppArmor 配置（generated），不改成 unconfined
+                lines = None
+        if lines is not None:
             new_lines = []
             apparmor_set = False
             for line in lines:
@@ -3336,12 +3563,8 @@ def restore_zfs_backup(backup_path, newname, task_key=None, on_progress=None, ta
             _write_restored_config(container_dir, work_dir, newname)
         else:
             with open(os.path.join(work_dir, "config"), "w") as f:
-                f.write("lxc.include = /usr/share/lxc/config/common.conf\n")
-                f.write("lxc.arch = linux64\n")
-                f.write(f"lxc.rootfs.path = dir:{os.path.join(container_dir, 'rootfs')}\n")
-                f.write(f"lxc.uts.name = {newname}\n")
-                f.write("lxc.apparmor.profile = unconfined\n")
-                f.write("lxc.apparmor.allow_nesting = 1\n")
+                f.write(minimal_container_config(
+                    newname, os.path.join(container_dir, "rootfs"), owner_from_rootfs(new_rootfs)))
 
         if existed:
             was_running = _container_running(newname)
@@ -3654,6 +3877,7 @@ def write_container_network_config(name):
                 f.write("auto lo\niface lo inet loopback\n\nsource /etc/network/interfaces.d/*\n")
 
         logger.info("已写入容器 %s 的 DHCP 网络配置", name)
+        fix_rootfs_owners(rootfs_path, container_rootfs_owner(name), NETWORK_WRITTEN_PATHS)
 
         # 3. 尝试应用（仅在容器运行时有效）
         pid_path = os.path.join(LXC_PATH, name, "rootfs", "..")  # just for path check
@@ -5155,12 +5379,7 @@ if HAS_AIOHTTP:
             os.makedirs(config_path, exist_ok=True)
             config_file = os.path.join(config_path, "config")
             with open(config_file, "w") as f:
-                f.write("lxc.include = /usr/share/lxc/config/common.conf\n")
-                f.write("lxc.arch = linux64\n")
-                f.write(f"lxc.rootfs.path = dir:{new_full}\n")
-                f.write(f"lxc.uts.name = {name}\n")
-                f.write("lxc.apparmor.profile = unconfined\n")
-                f.write("lxc.apparmor.allow_nesting = 1\n")
+                f.write(minimal_container_config(name, new_full, owner_from_rootfs(new_full)))
             logger.info("克隆 %s → %s (rootfs=%s)", source, name, new_full)
             network_type = body.get("network_type") or "bridge"
             await async_call(write_container_network_config, name)
@@ -5217,12 +5436,7 @@ if HAS_AIOHTTP:
             os.makedirs(config_path, exist_ok=True)
             config_file = os.path.join(config_path, "config")
             with open(config_file, "w") as f:
-                f.write("lxc.include = /usr/share/lxc/config/common.conf\n")
-                f.write("lxc.arch = linux64\n")
-                f.write(f"lxc.rootfs.path = dir:{new_full}\n")
-                f.write(f"lxc.uts.name = {name}\n")
-                f.write("lxc.apparmor.profile = unconfined\n")
-                f.write("lxc.apparmor.allow_nesting = 1\n")
+                f.write(minimal_container_config(name, new_full, owner_from_rootfs(new_full)))
             logger.info("从快照克隆 %s → %s (rootfs=%s)", snap_full, name, new_full)
             network_type = body.get("network_type") or "bridge"
             # _after_create 内含 lxc-attach（最多 3×15s），放线程里跑
@@ -5629,8 +5843,16 @@ if HAS_AIOHTTP:
                 return {"ok": False, "msg": f"rootfs 子卷不可用: {zfs_mount}"}
 
             try:
+                _unpriv = bool(body.get("unprivileged"))
+                owner = unprivileged_owner() if _unpriv else RootfsOwner()
                 # 3. 解压模板到 rootfs 子卷
-                if template_path.endswith('.tar.zst'):
+                if _unpriv:
+                    # 无特权容器：在用户命名空间里解压，属主直接落在映射段内
+                    _ok_x, _err_x = extract_template_unprivileged(template_path, zfs_mount, owner)
+                    if not _ok_x:
+                        zfs_destroy_dataset(dataset, recursive=True)
+                        return {"ok": False, "msg": _err_x}
+                elif template_path.endswith('.tar.zst'):
                     result = subprocess.run(
                         ["tar", "--zstd", "-xf", template_path, "-C", zfs_mount],
                         capture_output=True, text=True, timeout=120
@@ -5641,18 +5863,6 @@ if HAS_AIOHTTP:
                 else:
                     with tarfile.open(template_path, "r:*") as tar:
                         tar.extractall(path=zfs_mount)
-
-                # 3b. 无特权容器：把 rootfs 整体映射到宿主 100000 起
-                _unpriv = bool(body.get("unprivileged"))
-                _subid = root_subid_start() if _unpriv else 0
-                if _unpriv:
-                    _r = subprocess.run(
-                        ["chown", "-R", f"{_subid}:{_subid}", zfs_mount],
-                        capture_output=True, text=True, timeout=600
-                    )
-                    if _r.returncode != 0:
-                        zfs_destroy_dataset(dataset, recursive=True)
-                        return {"ok": False, "msg": f"设置无特权容器的 rootfs 属主失败: {_r.stderr[:200]}"}
 
                 # 4. 写入 LXC config（dir 后端指向子卷）
                 # 网络部分统一交给 write_container_network_config_by_type 处理，
@@ -5705,13 +5915,7 @@ if HAS_AIOHTTP:
                     "lxc.start.delay = 2\n"
                     "lxc.tty.max = 1\n"
                     + (
-                        # The legacy cgns profile can deny mounts used by modern systemd's
-                        # generator sandbox (lxc/lxc#4402). Keep AppArmor confinement via
-                        # LXC's per-container generated profile.
-                        f"lxc.idmap = u 0 {_subid} 65536\n"
-                        f"lxc.idmap = g 0 {_subid} 65536\n"
-                        "lxc.mount.auto = proc:rw sys:ro cgroup:rw\n"
-                        "lxc.apparmor.profile = generated\n"
+                        unprivileged_config_lines(owner)
                         if _unpriv else
                         # 特权容器：容器内 root = 宿主 root
                         "lxc.apparmor.profile = unconfined\n"
@@ -5753,6 +5957,10 @@ if HAS_AIOHTTP:
                         _srv = [x.strip() for x in _dns.replace(";", ",").split(",") if x.strip()]
                         _rc = os.path.join(zfs_mount, "etc", "resolv.conf")
                         os.makedirs(os.path.dirname(_rc), exist_ok=True)
+                        # 模板里常是指向 systemd-resolved 的符号链接；以宿主 root 身份
+                        # 顺着链接写可能写到 rootfs 之外，先换成普通文件
+                        if os.path.islink(_rc):
+                            os.unlink(_rc)
                         with open(_rc, "w") as fh:
                             if _dns_domain:
                                 fh.write(f"search {_dns_domain}\n")
@@ -5832,6 +6040,10 @@ if HAS_AIOHTTP:
                 if not (body.get("ipv4_address") or "").strip():
                     write_container_network_config(name)
                 ensure_lxc_symlink(name)
+
+                # 6b. 无特权容器：上面以宿主 root 身份新建的文件在容器里属于 nobody，
+                #     sshd 会因此拒绝 authorized_keys，容器内 root 也改不了这些文件
+                fix_rootfs_owners(zfs_mount, owner, CREATE_WRITTEN_PATHS)
 
                 # 7. 启动容器
                 lxc_start = run_lxc("start", ["-d", "-n", name], timeout=30)
