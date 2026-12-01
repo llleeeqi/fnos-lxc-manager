@@ -1557,6 +1557,41 @@ class UnprivilegedContainerTests(unittest.TestCase):
                                  (os.path.join("root", ".ssh", "authorized_keys"), 0o600),
                                  (os.path.join("etc", "resolv.conf"), 0o644)])
 
+    def _lxcfs(self, states):
+        calls = []
+
+        def systemctl(*args, timeout=30):
+            calls.append(args)
+            if args[0] in ("is-active", "is-enabled"):
+                return (0 if states[args[0]] else 3), "", ""
+            if args[:2] == ("enable", "--now"):
+                states.update(states.get("after_enable", {}))
+                return (0 if states["is-active"] else 1), "", states.get("enable_err", "")
+            return 0, "status text", ""
+        with patch.object(fnlxc.shutil, "which", return_value="/usr/bin/x"), \
+                patch.object(fnlxc.os.path, "isfile", return_value=True), \
+                patch.object(fnlxc, "_systemctl", side_effect=systemctl), \
+                patch.object(fnlxc.logger, "disabled", True):
+            return fnlxc.ensure_lxcfs(), calls
+
+    def test_lxcfs_running_is_left_alone(self):
+        st, calls = self._lxcfs({"is-active": True, "is-enabled": True})
+        self.assertTrue(st["active"] and st["enabled"])
+        self.assertNotIn(("enable", "--now", "lxcfs"), calls)
+
+    def test_lxcfs_stopped_is_enabled_and_started(self):
+        st, calls = self._lxcfs({"is-active": False, "is-enabled": False,
+                                 "after_enable": {"is-active": True, "is-enabled": True}})
+        self.assertIn(("enable", "--now", "lxcfs"), calls)
+        self.assertTrue(st["active"] and st["enabled"])
+        self.assertEqual(st["error"], "")
+
+    def test_lxcfs_start_failure_is_reported(self):
+        st, _ = self._lxcfs({"is-active": False, "is-enabled": False, "enable_err": "fuse: device not found"})
+        self.assertFalse(st["active"])
+        self.assertIn("fuse", st["error"])
+        self.assertTrue(fnlxc.LXCFS_STATUS["checked"])
+
     def test_after_create_keeps_generated_profile_for_unprivileged(self):
         cfg = self.root / "config"
         for text, expected in (("lxc.idmap = u 0 362144 65536\nlxc.apparmor.profile = generated\n", "generated"),

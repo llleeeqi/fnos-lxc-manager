@@ -89,7 +89,7 @@ APP_ROOT = os.path.normpath(os.environ.get("TRIM_APPDEST", os.path.join(os.path.
 UI_DIR = os.path.join(APP_ROOT, "ui")
 
 # 版本号：build.sh 把 manifest 的 version 写进 app/.version，优先读它；常量只是兜底
-APP_VERSION_FALLBACK = "2.7.8"
+APP_VERSION_FALLBACK = "2.7.9"
 
 
 def _read_app_version():
@@ -6418,7 +6418,8 @@ if HAS_AIOHTTP:
 
     async def handle_health(request):
         """健康检查接口 — fnOS 框架 class=check 阶段调用"""
-        return web.json_response({"success": True, "status": "healthy", "version": APP_VERSION})
+        return web.json_response({"success": True, "status": "healthy", "version": APP_VERSION,
+                                  "lxcfs": LXCFS_STATUS})
 
     async def handle_list_all_backups(request):
         """GET /api/backups — 扫描备份目录，返回所有容器的所有备份文件（不依赖源容器）"""
@@ -6777,6 +6778,52 @@ if HAS_AIOHTTP:
 # Entry point
 # ══════════════════════════════════════════════════
 
+LXCFS_STATUS = {"checked": False}
+LXCFS_HOOK = "/usr/share/lxc/config/common.conf.d/00-lxcfs.conf"
+
+
+def _systemctl(*args, timeout=30):
+    try:
+        r = subprocess.run(["systemctl", *args], capture_output=True, text=True, timeout=timeout)
+        return r.returncode, (r.stdout or "").strip(), (r.stderr or "").strip()
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return 1, "", str(e)
+
+
+def ensure_lxcfs():
+    """确保宿主 lxcfs 在运行并开机自启。
+
+    lxcfs 让容器里的 free/top//proc/meminfo/uptime 显示容器自己的配额，而不是宿主的。
+    安装时只装了 lxcfs 包；fnOS 上服务可能没有被启用或没有启动，这里在后端启动时兜底。
+    已在运行的容器要重启后才会挂上 lxcfs。
+    """
+    status = {"checked": True, "installed": bool(shutil.which("lxcfs")),
+              "hook": os.path.isfile(LXCFS_HOOK), "active": False, "enabled": False, "error": ""}
+    if not status["installed"] or not shutil.which("systemctl"):
+        status["error"] = "未安装 lxcfs" if not status["installed"] else "没有 systemctl"
+        LXCFS_STATUS.update(status)
+        logger.warning("lxcfs 检查: %s", status["error"])
+        return status
+    status["active"] = _systemctl("is-active", "--quiet", "lxcfs")[0] == 0
+    status["enabled"] = _systemctl("is-enabled", "--quiet", "lxcfs")[0] == 0
+    if not (status["active"] and status["enabled"]):
+        logger.info("lxcfs 未运行或未开机自启（active=%s enabled=%s），正在启用", status["active"], status["enabled"])
+        rc, out, err = _systemctl("enable", "--now", "lxcfs", timeout=60)
+        status["active"] = _systemctl("is-active", "--quiet", "lxcfs")[0] == 0
+        status["enabled"] = _systemctl("is-enabled", "--quiet", "lxcfs")[0] == 0
+        if not status["active"]:
+            _, st_out, _ = _systemctl("status", "lxcfs", "--no-pager", "-l", "-n", "15")
+            status["error"] = (err or st_out or "启动失败")[-600:]
+            logger.warning("lxcfs 启动失败: %s\n%s", err, st_out[-1500:])
+        else:
+            logger.info("lxcfs 已启动并设为开机自启；已在运行的容器重启后生效")
+    if not status["hook"]:
+        logger.warning("缺少 %s，容器不会挂载 lxcfs", LXCFS_HOOK)
+    LXCFS_STATUS.update(status)
+    logger.info("lxcfs 状态: %s", status)
+    return status
+
+
 def main():
     logger.info("FnLxc v2 后端启动中...")
     logger.info("Socket: %s", SOCKET_PATH)
@@ -6802,6 +6849,11 @@ def main():
         mark_interrupted_backup_migration()
     except Exception as e:
         logger.warning("检查未完成的备份迁移失败: %s", e)
+    if _is_root():
+        try:
+            ensure_lxcfs()
+        except Exception as e:
+            logger.warning("检查 lxcfs 失败: %s", e)
 
     if HAS_AIOHTTP:
         server_app = web.Application(middlewares=[admin_guard_middleware])
