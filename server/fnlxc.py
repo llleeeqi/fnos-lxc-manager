@@ -89,7 +89,7 @@ APP_ROOT = os.path.normpath(os.environ.get("TRIM_APPDEST", os.path.join(os.path.
 UI_DIR = os.path.join(APP_ROOT, "ui")
 
 # 版本号：build.sh 把 manifest 的 version 写进 app/.version，优先读它；常量只是兜底
-APP_VERSION_FALLBACK = "2.7.6"
+APP_VERSION_FALLBACK = "2.7.7"
 
 
 def _read_app_version():
@@ -2319,12 +2319,48 @@ def unprivileged_config_lines(owner):
     # The legacy cgns profile can deny mounts used by modern systemd's
     # generator sandbox (lxc/lxc#4402). Keep AppArmor confinement via
     # LXC's per-container generated profile.
+    # allow_nesting：systemd 256+ 的服务沙箱（凭据、PrivateTmp 等）需要在容器里做挂载，
+    # 不开时 journald 以 243/CREDENTIALS 退出、tmp.mount 等失败（PVE 的无特权容器默认开 nesting）。
+    # 无特权容器里容器 root 不是宿主 root，开 nesting 不会给宿主权限。
     return (
         f"lxc.idmap = u 0 {owner.uid} {owner.count}\n"
         f"lxc.idmap = g 0 {owner.gid} {owner.count}\n"
         "lxc.mount.auto = proc:rw sys:ro cgroup:rw\n"
         "lxc.apparmor.profile = generated\n"
+        "lxc.apparmor.allow_nesting = 1\n"
     )
+
+
+def regenerate_ssh_host_keys(rootfs, owner):
+    """删除模板自带的 SSH 主机密钥并重新生成（同 PVE）。
+
+    同一模板建出的容器原本共用一套主机密钥；部分模板里私钥权限还是 0755，sshd 会拒绝启动。
+    用宿主的 ssh-keygen -A -f <rootfs> 写入 rootfs/etc/ssh，再把属主改成容器 root。
+    """
+    ssh_dir = os.path.join(rootfs, "etc", "ssh")
+    if not os.path.isdir(ssh_dir) or os.path.islink(ssh_dir):
+        return False
+    for f in glob.glob(os.path.join(ssh_dir, "ssh_host_*")):
+        try:
+            os.unlink(f)
+        except OSError as e:
+            logger.warning("删除模板主机密钥 %s 失败: %s", f, e)
+    try:
+        r = subprocess.run(["ssh-keygen", "-A", "-f", rootfs], capture_output=True, text=True, timeout=120)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        logger.warning("生成 SSH 主机密钥失败: %s", e)
+        return False
+    if r.returncode != 0:
+        logger.warning("生成 SSH 主机密钥失败: %s", (r.stderr or r.stdout).strip()[:300])
+        return False
+    for f in glob.glob(os.path.join(ssh_dir, "ssh_host_*")):
+        try:
+            owner.fix(f)
+            if not f.endswith(".pub"):
+                os.chmod(f, 0o600)
+        except OSError as e:
+            logger.warning("设置主机密钥 %s 属主失败: %s", f, e)
+    return True
 
 
 def minimal_container_config(name, rootfs_path, owner):
@@ -6019,6 +6055,8 @@ if HAS_AIOHTTP:
                         logger.warning("写入容器 %s 的 SSH 公钥失败: %s", name, _msg)
                 if _pwd or _key:
                     enable_root_ssh(zfs_mount)
+                # 每个容器一套自己的 SSH 主机密钥（模板自带的那套是共用的，权限也可能不对）
+                regenerate_ssh_host_keys(zfs_mount, owner)
 
                 # 5. 设置容器内 hostname
                 try:

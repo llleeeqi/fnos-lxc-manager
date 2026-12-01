@@ -1391,6 +1391,7 @@ class UnprivilegedContainerTests(unittest.TestCase):
         self.assertIn("lxc.idmap = u 0 362144 65536\n", text)
         self.assertIn("lxc.idmap = g 0 362144 65536\n", text)
         self.assertIn("lxc.apparmor.profile = generated\n", text)
+        self.assertIn("lxc.apparmor.allow_nesting = 1\n", text)
         self.assertNotIn("unconfined", text)
         priv = fnlxc.minimal_container_config("ct", "/r", fnlxc.RootfsOwner())
         self.assertIn("lxc.apparmor.profile = unconfined\n", priv)
@@ -1474,6 +1475,27 @@ class UnprivilegedContainerTests(unittest.TestCase):
             ok, msg = fnlxc.extract_template_unprivileged(str(tpl), str(self.root), owner)
         self.assertFalse(ok)
         self.assertIn("Permission denied", msg)
+
+    def test_template_host_keys_are_replaced_and_owned_by_container_root(self):
+        ssh = self.root / "rootfs" / "etc" / "ssh"
+        ssh.mkdir(parents=True)
+        (ssh / "ssh_host_rsa_key").write_text("shared", encoding="utf-8")
+        (ssh / "sshd_config").write_text("", encoding="utf-8")
+
+        def keygen(cmd, **kw):
+            self.assertEqual(cmd, ["ssh-keygen", "-A", "-f", str(self.root / "rootfs")])
+            for n in ("ssh_host_ed25519_key", "ssh_host_ed25519_key.pub"):
+                (ssh / n).write_text("new", encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        fixed, modes = [], {}
+        with patch.object(fnlxc.subprocess, "run", side_effect=keygen), \
+                patch.object(fnlxc.RootfsOwner, "fix", lambda self, p: fixed.append(os.path.basename(p))), \
+                patch.object(fnlxc.os, "chmod", side_effect=lambda p, m: modes.__setitem__(os.path.basename(p), m)):
+            self.assertTrue(fnlxc.regenerate_ssh_host_keys(str(self.root / "rootfs"), fnlxc.RootfsOwner(100000, 100000)))
+        self.assertFalse((ssh / "ssh_host_rsa_key").exists())
+        self.assertTrue((ssh / "sshd_config").exists())
+        self.assertEqual(sorted(fixed), ["ssh_host_ed25519_key", "ssh_host_ed25519_key.pub"])
+        self.assertEqual(modes, {"ssh_host_ed25519_key": 0o600})
 
     def test_after_create_keeps_generated_profile_for_unprivileged(self):
         cfg = self.root / "config"
