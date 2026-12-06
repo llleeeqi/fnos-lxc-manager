@@ -6766,7 +6766,7 @@ if HAS_AIOHTTP:
     async def handle_health(request):
         """健康检查接口 — fnOS 框架 class=check 阶段调用"""
         return web.json_response({"success": True, "status": "healthy", "version": APP_VERSION,
-                                  "lxcfs": LXCFS_STATUS})
+                                  "lxcfs": LXCFS_STATUS, "autostart": AUTOSTART_STATUS})
 
     async def handle_list_all_backups(request):
         """GET /api/backups — 扫描备份目录，返回所有容器的所有备份文件（不依赖源容器）"""
@@ -7173,6 +7173,143 @@ def ensure_lxcfs():
     return status
 
 
+AUTOSTART_MARKER = "/run/lxcmanager-autostart.bootid"
+AUTOSTART_MAX_UPTIME = 30 * 60      # 开机超过 30 分钟才首次启动后端（如中途安装/升级），不再补启动
+AUTOSTART_STATUS = {"checked": False}
+
+
+def _read_text(path):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def _host_uptime():
+    try:
+        return float(_read_text("/proc/uptime").split()[0])
+    except (IndexError, ValueError):
+        return None
+
+
+def autostart_candidates():
+    """LXC_PATH 下设置了 lxc.start.auto = 1 的容器，按 lxc.start.order 降序（与 lxc-autostart 一致）。
+    返回 [(name, delay_seconds)]。"""
+    found = []
+    try:
+        names = sorted(os.listdir(LXC_PATH))
+    except OSError as e:
+        logger.warning("开机自启: 扫描 %s 失败: %s", LXC_PATH, e)
+        return found
+    for name in names:
+        if not validate_container_name(name):
+            continue
+        cfg = os.path.join(LXC_PATH, name, "config")
+        if not os.path.isfile(cfg):
+            continue
+        auto, order, delay = False, 0, 0
+        try:
+            with open(cfg) as f:
+                for line in f:
+                    key, sep, val = line.partition("=")
+                    if not sep:
+                        continue
+                    key, val = key.strip(), val.strip()
+                    if key == "lxc.start.auto":
+                        auto = val.lower() in ("1", "yes", "true")
+                    elif key == "lxc.start.order":
+                        order = parse_int(val, 0)
+                    elif key == "lxc.start.delay":
+                        delay = max(0, min(parse_int(val, 0), 300))
+        except OSError as e:
+            logger.warning("开机自启: 读取 %s 失败: %s", cfg, e)
+            continue
+        if auto:
+            found.append((order, name, delay))
+    found.sort(key=lambda x: (-x[0], x[1]))
+    return [(name, delay) for _, name, delay in found]
+
+
+def autostart_containers_on_boot(force=False):
+    """开机后由后端启动 lxc.start.auto = 1 的容器。
+
+    Debian 的 lxc.service 在开机早期执行 lxc-autostart，此时 fnOS 存储空间（/volN）往往还没挂载，
+    /var/lib/lxc 下指向存储卷的符号链接是断的，lxc-autostart 找不到任何容器，自启静默失效；
+    而且那条路径也不会给直通的核显补 ACL。这里在后端启动（存储卷已可用）时补做一次。
+
+    每次开机只做一次：用 /run（tmpfs，重启清空）里记录的 boot_id 判断，
+    这样同一次开机内重启/升级应用不会把用户手动停掉的容器又拉起来。
+    """
+    status = {"checked": True, "boot_id": "", "skipped": "", "started": [], "already_running": [],
+              "failed": {}}
+    boot_id = _read_text("/proc/sys/kernel/random/boot_id")
+    status["boot_id"] = boot_id
+    if not force:
+        if boot_id and _read_text(AUTOSTART_MARKER) == boot_id:
+            status["skipped"] = "本次开机已处理过"
+            AUTOSTART_STATUS.update(status)
+            logger.info("开机自启: 本次开机已处理过，跳过")
+            return status
+        uptime = _host_uptime()
+        if uptime is not None and uptime > AUTOSTART_MAX_UPTIME:
+            status["skipped"] = f"宿主已运行 {int(uptime)} 秒，不是开机阶段"
+            logger.info("开机自启: %s，跳过（不拉起手动停止的容器）", status["skipped"])
+            _write_autostart_marker(boot_id)
+            AUTOSTART_STATUS.update(status)
+            return status
+    _write_autostart_marker(boot_id)
+
+    try:
+        busy = {n for n, t in (list_container_tasks() or {}).items() if t.get("status") == "running"}
+    except Exception:
+        busy = set()
+    candidates = autostart_candidates()
+    logger.info("开机自启: 候选容器 %s", ", ".join(n for n, _ in candidates) or "(无)")
+    for name, delay in candidates:
+        if name in busy:
+            status["failed"][name] = "有进行中的任务"
+            continue
+        if _container_running(name):
+            status["already_running"].append(name)
+            continue
+        try:
+            apply_container_gpu_acl(name)
+        except Exception as e:
+            logger.warning("开机自启: %s 补核显授权失败: %s", name, e)
+        r = run_lxc("start", ["-d", "-n", name], timeout=60)
+        if r.get("code") == 0:
+            status["started"].append(name)
+            logger.info("开机自启: 已启动 %s", name)
+            if delay:
+                time.sleep(delay)
+        else:
+            err = (r.get("stderr") or r.get("stdout") or "启动失败").strip()[-600:]
+            status["failed"][name] = err
+            logger.warning("开机自启: 启动 %s 失败: %s", name, err)
+    AUTOSTART_STATUS.update(status)
+    return status
+
+
+def _write_autostart_marker(boot_id):
+    if not boot_id:
+        return
+    try:
+        with open(AUTOSTART_MARKER, "w") as f:
+            f.write(boot_id + "\n")
+    except OSError as e:
+        logger.warning("开机自启: 写入 %s 失败: %s", AUTOSTART_MARKER, e)
+
+
+def _autostart_in_background():
+    def _run():
+        try:
+            autostart_containers_on_boot()
+        except Exception as e:
+            logger.warning("开机自启失败: %s", e)
+    threading.Thread(target=_run, name="lxc-autostart", daemon=True).start()
+
+
 def main():
     logger.info("FnLxc v2 后端启动中...")
     logger.info("Socket: %s", SOCKET_PATH)
@@ -7207,6 +7344,7 @@ def main():
             apply_all_gpu_acls()
         except Exception as e:
             logger.warning("补齐核显授权失败: %s", e)
+        _autostart_in_background()
 
     if HAS_AIOHTTP:
         server_app = web.Application(middlewares=[admin_guard_middleware])

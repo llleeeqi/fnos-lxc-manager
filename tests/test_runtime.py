@@ -240,6 +240,75 @@ class RegisterExistingContainersTests(unittest.TestCase):
             self.assertFalse((default / "taken").is_symlink())
 
 
+class BootAutostartTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.lxc = self.root / "lxc"
+        configs = {
+            "agent-box": "lxc.start.auto = 1\nlxc.start.delay = 0\n",
+            "web": "lxc.start.auto = 1\nlxc.start.order = 10\n",
+            "running": "lxc.start.auto = 1\n",
+            "manual": "lxc.start.auto = 0\n",
+            "noflag": "lxc.uts.name = noflag\n",
+        }
+        for name, text in configs.items():
+            (self.lxc / name).mkdir(parents=True)
+            (self.lxc / name / "config").write_text(text)
+        (self.lxc / ".restore-x").mkdir()
+        self.marker = self.root / "autostart.bootid"
+        self.boot = self.root / "boot_id"
+        self.boot.write_text("boot-1\n")
+        self.uptime = self.root / "uptime"
+        self.uptime.write_text("95.3 120.0\n")
+        real_read = fnlxc._read_text
+        paths = {"/proc/sys/kernel/random/boot_id": self.boot, "/proc/uptime": self.uptime}
+        self.started = []
+
+        def fake_lxc(key, args, timeout=30):
+            self.started.append(args[-1])
+            return {"code": 0, "stdout": "", "stderr": ""}
+        for p in (patch.object(fnlxc, "LXC_PATH", str(self.lxc)),
+                  patch.object(fnlxc, "AUTOSTART_MARKER", str(self.marker)),
+                  patch.object(fnlxc, "_read_text", side_effect=lambda p: real_read(str(paths.get(p, p)))),
+                  patch.object(fnlxc, "_container_running", side_effect=lambda n: n == "running"),
+                  patch.object(fnlxc, "apply_container_gpu_acl", return_value=None),
+                  patch.object(fnlxc, "list_container_tasks", return_value={}),
+                  patch.object(fnlxc, "run_lxc", side_effect=fake_lxc),
+                  patch.object(fnlxc.time, "sleep", return_value=None),
+                  patch.object(fnlxc.logger, "disabled", True)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_starts_autostart_containers_in_order_once_per_boot(self):
+        st = fnlxc.autostart_containers_on_boot()
+        self.assertEqual(self.started, ["web", "agent-box"])
+        self.assertEqual(st["already_running"], ["running"])
+        self.assertEqual(self.marker.read_text().strip(), "boot-1")
+        self.started.clear()
+        again = fnlxc.autostart_containers_on_boot()   # 同一次开机内重启后端
+        self.assertEqual(self.started, [])
+        self.assertTrue(again["skipped"])
+
+    def test_new_boot_starts_again(self):
+        self.marker.write_text("boot-0\n")
+        fnlxc.autostart_containers_on_boot()
+        self.assertEqual(self.started, ["web", "agent-box"])
+
+    def test_late_install_does_not_start_stopped_containers(self):
+        self.uptime.write_text("86400.0 1.0\n")
+        st = fnlxc.autostart_containers_on_boot()
+        self.assertEqual(self.started, [])
+        self.assertTrue(st["skipped"])
+        self.assertEqual(self.marker.read_text().strip(), "boot-1")
+
+    def test_failure_is_reported(self):
+        fnlxc.run_lxc.side_effect = lambda k, a, timeout=30: {"code": 1, "stdout": "", "stderr": "bridge missing"}
+        st = fnlxc.autostart_containers_on_boot()
+        self.assertEqual(st["failed"], {"web": "bridge missing", "agent-box": "bridge missing"})
+
+
 class UnregisterContainersTests(unittest.TestCase):
     @unittest.skipIf(os.name == "nt", "需要 POSIX 符号链接")
     def test_only_links_into_managed_root_are_removed(self):
