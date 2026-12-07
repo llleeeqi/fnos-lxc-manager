@@ -15,6 +15,8 @@ PLATFORM="$(meta platform)"
 cp -r "$ROOT/cmd" "$ROOT/config" "$ROOT/wizard" "$SRC/"
 cp "$ROOT/ICON.PNG" "$ROOT/ICON_256.PNG" "$ROOT/manifest" "$SRC/"
 cp -r "$ROOT/ui" "$ROOT/templates" "$APP/"
+# 静态资源的缓存参数跟版本号走，升级后浏览器不会继续用旧的 app.js / style.css
+sed -i -E "s/(app\.js|style\.css)\?v=[^\"']*/\1?v=$VERSION/g" "$APP/ui/index.html"
 mkdir -p "$APP/server"
 cp "$ROOT/server/fnlxc.py" "$ROOT/server/host_environment.py" "$ROOT/server/fnlxc_server" "$APP/server/"
 printf '%s\n' "$VERSION" > "$APP/.version"

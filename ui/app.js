@@ -1441,42 +1441,20 @@ async function renderDetailMeta(body) {
       </div>
     </div>
     <div class="detail-section">
-      <h4>设备直通</h4>
+      <h4>设备与兼容</h4>
       <div id="meta-devices" class="meta-edit-group"><div class="help-text">正在检测宿主设备…</div></div>
-    </div>
-    <div class="detail-section">
-      <h4>容器兼容</h4>
-      <div class="meta-edit-group">${nestingRowHtml('meta-nesting', c.nesting || {}, 'saveMetaNesting()')}</div>
     </div>`;
-  renderDeviceOptions('meta-devices', 'md', c.devices || {}, true);
+  renderDeviceOptions('meta-devices', 'md', c.devices || {}, true, c.nesting || {});
 }
 
-// Docker 兼容（嵌套容器）开关：详情页与创建表单共用。
-// state = {nesting: bool, configurable: bool}；configurable=false 为特权容器（AppArmor unconfined，始终可嵌套）。
-function nestingRowHtml(id, state, onchange) {
-  const configurable = state.configurable !== false;
-  const checked = state.nesting !== false;
+// 「设备与兼容」每一项下方的小字提示 + ⓘ 可展开说明。
+function optionNoteHtml(id, note, tipHtml, warn = true) {
   return `
-    <div class="meta-edit-row nesting-row">
-      <label for="${id}">Docker 兼容（嵌套容器）</label>
-      <label class="toggle"><input type="checkbox" id="${id}" ${checked ? 'checked' : ''} ${configurable ? '' : 'disabled'} ${onchange ? `onchange="${onchange}"` : ''}><span class="toggle-slider"></span></label>
-      <div class="nesting-note">
-        ${configurable
-          ? '<span class="nesting-warn">改变可能导致 Docker 运行异常</span>'
-          : '<span>特权容器不受 AppArmor 限制，始终支持 Docker</span>'}
+      <div class="option-note">
+        <span class="${warn ? 'option-warn' : ''}">${note}</span>
         <button type="button" class="info-tip-btn" aria-label="说明" aria-expanded="false" aria-controls="${id}-tip" onclick="toggleInfoTip(this)">i</button>
       </div>
-      <div class="info-tip" id="${id}-tip" hidden>
-        <p><b>这个开关控制什么：</b>LXC 的 <code>lxc.apparmor.allow_nesting</code>。开启后，AppArmor 允许容器里再挂载 proc、sysfs、建立新的命名空间——这正是 Docker、Podman、容器内 LXC 启动它们自己的容器时要做的事。</p>
-        <p><b>关闭后会怎样：</b></p>
-        <ul>
-          <li>容器里的 Docker / Podman 无法启动容器，常见报错是 <code>permission denied</code>、<code>can't mount proc</code>、<code>failed to create shim task</code>；docker compose 同样不可用。</li>
-          <li>systemd 256 及以上的系统（如 Debian 13、Ubuntu 24.10+）的服务沙箱也依赖它：journald 可能以 <code>243/CREDENTIALS</code> 退出，部分带 PrivateTmp 等隔离选项的服务启动失败。</li>
-        </ul>
-        <p><b>为什么还提供关闭：</b>开启时容器内能做的挂载更多，攻击面略大。无特权容器里的 root 不是宿主 root，开启的风险很小；容器里不跑 Docker、系统也较旧时，可以关闭以收紧限制。</p>
-        <p>修改后需<b>重启容器</b>才会生效。</p>
-      </div>
-    </div>`;
+      <div class="info-tip" id="${id}-tip" hidden>${tipHtml}</div>`;
 }
 function toggleInfoTip(btn) {
   const tip = document.getElementById(btn.getAttribute('aria-controls'));
@@ -1485,16 +1463,72 @@ function toggleInfoTip(btn) {
   btn.setAttribute('aria-expanded', String(!tip.hidden));
   btn.classList.toggle('active', !tip.hidden);
 }
-async function saveMetaNesting() {
-  const input = document.getElementById('meta-nesting');
-  const v = input.checked;
-  try {
-    const r = await lxc(`/${encodeURIComponent(currentContainer)}/nesting`, 'PUT', { nesting: v });
-    toast(r.message || `Docker 兼容已${v ? '开启' : '关闭'}`, 'success');
-  } catch (e) {
-    input.checked = !v;
-    toast('更新失败: ' + e.message, 'error');
+
+const RESTART_TIP = '<p>修改后点下方「保存」，运行中的容器需<b>重启</b>才会生效。</p>';
+const DEVICE_TIPS = {
+  gpu: {
+    note: '改变可能导致硬件转码 / 加速不可用',
+    tip: `
+        <p><b>这个选项控制什么：</b>把宿主核显的渲染节点（如 <code>/dev/dri/renderD128</code>）共享给容器，宿主自己照常可用，多个容器也可以同时共享。应用会自动在宿主上给容器的 render 组授权。</p>
+        <p><b>用途：</b>ffmpeg / Jellyfin / Emby 的 VAAPI、QSV 硬件编解码，浏览器和 OpenGL 加速，OpenVINO、OpenCL 等轻量计算。</p>
+        <p><b>不直通会怎样：</b></p>
+        <ul>
+          <li>容器里没有 <code>/dev/dri</code>，转码只能用 CPU 软解，占用高、速度慢；<code>vainfo</code> 报 <code>failed to initialize display</code>。</li>
+          <li>直通后仍需让容器里运行程序的用户加入 <code>render</code> 组，否则会报 <code>permission denied</code>。</li>
+        </ul>
+        <p><b>代价：</b>容器能直接调用宿主的显卡驱动接口，攻击面略增；只共享渲染节点，不含显示输出。</p>`
+  },
+  tun: {
+    note: '改变可能导致 VPN / Tailscale 无法联网',
+    tip: `
+        <p><b>这个选项控制什么：</b>把 <code>/dev/net/tun</code> 交给容器，让程序能创建自己的虚拟网卡。</p>
+        <p><b>用途：</b>Tailscale、ZeroTier、OpenVPN、WireGuard（wireguard-go）、Clash / mihomo 的 TUN 模式。</p>
+        <p><b>关闭后会怎样：</b></p>
+        <ul>
+          <li>这些程序启动失败，常见报错是 <code>/dev/net/tun: no such file or directory</code> 或 <code>cannot open TUN</code>。</li>
+          <li>Tailscale 只能退回 <code>--tun=userspace-networking</code>，变成 SOCKS5 代理，不能透明路由、不能当出口节点。</li>
+        </ul>
+        <p><b>代价：</b>虚拟网卡只存在于容器自己的网络命名空间里，影响不到宿主网络；风险很小。</p>`
+  },
+  fuse: {
+    note: '改变可能导致 rclone、sshfs 等挂载失败',
+    tip: `
+        <p><b>这个选项控制什么：</b>把 <code>/dev/fuse</code> 交给容器，允许用户态程序在容器里挂载文件系统。</p>
+        <p><b>用途：</b><code>rclone mount</code>、sshfs、s3fs、直接运行 AppImage；旧内核上 Podman / Docker 的 fuse-overlayfs 存储也靠它（飞牛内核较新，Docker 一般不需要）。</p>
+        <p><b>关闭后会怎样：</b></p>
+        <ul>
+          <li>挂载时报 <code>fuse: device not found</code> 或 <code>failed to open /dev/fuse</code>。</li>
+          <li>AppImage 需要加 <code>--appimage-extract-and-run</code> 才能运行。</li>
+        </ul>
+        <p><b>代价：</b>挂载只在容器内可见；容器能调用宿主内核的 FUSE 接口，攻击面略增。</p>`
+  },
+  nesting: {
+    note: '改变可能导致 Docker 运行异常',
+    tip: `
+        <p><b>这个开关控制什么：</b>LXC 的 <code>lxc.apparmor.allow_nesting</code>。开启后，AppArmor 允许容器里再挂载 proc、sysfs、建立新的命名空间——这正是 Docker、Podman、容器内 LXC 启动它们自己的容器时要做的事。</p>
+        <p><b>关闭后会怎样：</b></p>
+        <ul>
+          <li>容器里的 Docker / Podman 无法启动容器，常见报错是 <code>permission denied</code>、<code>can't mount proc</code>、<code>failed to create shim task</code>；docker compose 同样不可用。</li>
+          <li>systemd 256 及以上的系统（如 Debian 13、Ubuntu 24.10+）的服务沙箱也依赖它：journald 可能以 <code>243/CREDENTIALS</code> 退出，部分带 PrivateTmp 等隔离选项的服务启动失败。</li>
+        </ul>
+        <p><b>为什么还提供关闭：</b>开启时容器内能做的挂载更多，攻击面略大。无特权容器里的 root 不是宿主 root，开启的风险很小；容器里不跑 Docker、系统也较旧时，可以关闭以收紧限制。</p>`
   }
+};
+
+// Docker 兼容（嵌套容器）开关。state = {nesting: bool, configurable: bool}；
+// configurable=false 为特权容器（AppArmor unconfined，始终可嵌套）。
+function nestingRowHtml(id, state) {
+  const configurable = state.configurable !== false;
+  const checked = state.nesting !== false;
+  const t = DEVICE_TIPS.nesting;
+  return `
+    <div class="meta-edit-row">
+      <label for="${id}">Docker 兼容（嵌套容器）</label>
+      <label class="toggle"><input type="checkbox" id="${id}" ${checked ? 'checked' : ''} ${configurable ? '' : 'disabled'}><span class="toggle-slider"></span></label>
+      ${configurable
+        ? optionNoteHtml(id, t.note, t.tip + RESTART_TIP)
+        : optionNoteHtml(id, '特权容器不受 AppArmor 限制，始终支持 Docker', t.tip, false)}
+    </div>`;
 }
 function syncCreateNesting() {
   const unpriv = document.getElementById('cl-unprivileged');
@@ -1504,10 +1538,10 @@ function syncCreateNesting() {
   const state = unpriv.checked
     ? { nesting: prev && !prev.disabled ? prev.checked : true, configurable: true }
     : { nesting: true, configurable: false };
-  box.innerHTML = nestingRowHtml('cl-nesting', state, '');
+  box.innerHTML = nestingRowHtml('cl-nesting', state);
 }
 
-// 设备直通选项（核显 / TUN / FUSE）：详情页与创建表单共用。prefix 区分两处的元素 id。
+// 「设备与兼容」：核显 / TUN / FUSE / Docker 兼容，详情页与创建表单共用。prefix 区分两处的元素 id。
 let hostDevicesCache = null;
 async function loadHostDevices() {
   if (!hostDevicesCache) {
@@ -1516,31 +1550,41 @@ async function loadHostDevices() {
   }
   return hostDevicesCache;
 }
-async function renderDeviceOptions(boxId, prefix, current, withSave) {
+async function renderDeviceOptions(boxId, prefix, current, withSave, nesting) {
   const box = document.getElementById(boxId);
   if (!box) return;
   let d;
   try { d = await loadHostDevices(); }
   catch (e) { box.innerHTML = `<div class="help-text">检测宿主设备失败：${esc(e.message)}</div>`; return; }
+  const restart = withSave ? RESTART_TIP : '';
+  const gpus = d.gpus || [];
   const gpuOpts = ['<option value="">不直通</option>']
-    .concat((d.gpus || []).map(g => `<option value="${escAttr(g.node)}" ${current.gpu === g.node ? 'selected' : ''}>${esc([g.vendor, g.driver, g.node].filter(Boolean).join(' · '))}</option>`))
+    .concat(gpus.map(g => `<option value="${escAttr(g.node)}" ${current.gpu === g.node ? 'selected' : ''}>${esc([g.vendor, g.driver, g.node].filter(Boolean).join(' · '))}</option>`))
     .join('');
-  const fixedRows = (d.fixed || []).map(f => `
+  const fixedRows = (d.fixed || []).map(f => {
+    const t = DEVICE_TIPS[f.key];
+    const id = `${prefix}-dev-${escAttr(f.key)}`;
+    return `
     <div class="meta-edit-row">
-      <label>${esc(f.label)}</label>
-      <label class="toggle"><input type="checkbox" id="${prefix}-dev-${escAttr(f.key)}" ${current[f.key] ? 'checked' : ''} ${f.available ? '' : 'disabled'}><span class="toggle-slider"></span></label>
-      ${f.available ? '' : '<span class="field-hint">宿主上没有该设备</span>'}
-    </div>`).join('');
+      <label for="${id}">${esc(f.label)}</label>
+      <label class="toggle"><input type="checkbox" id="${id}" ${current[f.key] ? 'checked' : ''} ${f.available ? '' : 'disabled'}><span class="toggle-slider"></span></label>
+      ${!f.available ? optionNoteHtml(id, '宿主上没有该设备', t ? t.tip : '', false)
+        : t ? optionNoteHtml(id, t.note, t.tip + restart) : ''}
+    </div>`;
+  }).join('');
+  const nestingState = nesting || { nesting: true, configurable: true };
   box.innerHTML = `
     <div class="meta-edit-row">
-      <label>核显（渲染节点）</label>
-      <select id="${prefix}-dev-gpu" ${(d.gpus || []).length ? '' : 'disabled'}>${gpuOpts}</select>
-      ${(d.gpus || []).length ? '' : '<span class="field-hint">宿主上没有检测到核显</span>'}
+      <label for="${prefix}-dev-gpu">核显（渲染节点）</label>
+      <select id="${prefix}-dev-gpu" ${gpus.length ? '' : 'disabled'}>${gpuOpts}</select>
+      ${gpus.length
+        ? optionNoteHtml(`${prefix}-dev-gpu`, DEVICE_TIPS.gpu.note, DEVICE_TIPS.gpu.tip + restart)
+        : optionNoteHtml(`${prefix}-dev-gpu`, '宿主上没有检测到核显', DEVICE_TIPS.gpu.tip, false)}
     </div>
     ${fixedRows}
-    <div class="help-text">核显与宿主共享（宿主照常可用），用于硬件视频编解码、浏览器加速；容器内运行程序的用户需加入 render 组。
-      TUN 用于 VPN、Clash TUN 模式、Tailscale；FUSE 用于 rclone、sshfs 等。直通的设备扩大了容器能接触的宿主内核接口，按需开启。</div>
+    <div id="${prefix}-nesting-box" class="option-slot">${nestingRowHtml(`${prefix}-nesting`, nestingState)}</div>
     ${withSave ? `<div class="meta-edit-row"><button class="btn btn-sm btn-primary" onclick="saveDevices()">保存</button><span class="field-hint">运行中的容器需重启后生效</span></div>` : ''}`;
+  if (prefix === 'cl') syncCreateNesting();
 }
 function readDeviceOptions(prefix) {
   const g = id => document.getElementById(`${prefix}-dev-${id}`);
@@ -1550,11 +1594,22 @@ function readDeviceOptions(prefix) {
     fuse: !!(g('fuse') && g('fuse').checked)
   };
 }
+let savingDevices = false;
 async function saveDevices() {
+  if (savingDevices) return;
+  savingDevices = true;
+  const name = currentContainer;
+  const nest = document.getElementById('md-nesting');
   try {
-    const r = await lxc(`/${encodeURIComponent(currentContainer)}/devices`, 'PUT', readDeviceOptions('md'));
-    toast(r.message || '已保存', 'success');
+    const r = await lxc(`/${encodeURIComponent(name)}/devices`, 'PUT', readDeviceOptions('md'));
+    let msg = r.message || '已保存';
+    if (nest && !nest.disabled) {
+      const n = await lxc(`/${encodeURIComponent(name)}/nesting`, 'PUT', { nesting: nest.checked });
+      if (n.restart_needed && !/重启/.test(msg)) msg += '，重启容器后生效';
+    }
+    toast(msg, 'success');
   } catch (e) { toast('保存失败: ' + e.message, 'error'); }
+  finally { savingDevices = false; }
 }
 
 async function saveMetaDesc() {
@@ -2895,7 +2950,6 @@ async function refreshLocalTemplateSelect() {
   const sel = document.getElementById('cl-template');
   if (!sel) return;
   if (!document.getElementById('cl-dev-gpu')) renderDeviceOptions('cl-devices', 'cl', {}, false);
-  if (!document.getElementById('cl-nesting')) syncCreateNesting();
   try {
     const r = await sys('/templates/cached');
     const items = r.data || [];
