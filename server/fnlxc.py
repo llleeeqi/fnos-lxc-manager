@@ -1918,6 +1918,7 @@ def get_container_info(name, allow_ip_attach=True):
     # MAC 与权限模式：从 config 读真实值，前端元数据页据此回填
     info["privileged"] = True
     info["devices"] = {"gpu": "", "tun": False, "fuse": False}
+    info["nesting"] = {"nesting": True, "configurable": False}
     try:
         _cfg = get_container_config_path(name)
         if os.path.isfile(_cfg):
@@ -1925,6 +1926,7 @@ def get_container_info(name, allow_ip_attach=True):
                 _has_idmap = False
                 _cfg_lines = _f.readlines()
                 info["devices"] = container_devices_from_lines(_cfg_lines)
+                info["nesting"] = container_nesting_from_lines(_cfg_lines)
                 for _line in _cfg_lines:
                     _t = _line.strip()
                     if _t.startswith("lxc.net.0.hwaddr"):
@@ -2318,20 +2320,77 @@ CREATE_WRITTEN_PATHS = NETWORK_WRITTEN_PATHS + (
 )
 
 
-def unprivileged_config_lines(owner):
+def unprivileged_config_lines(owner, nesting=True):
     # The legacy cgns profile can deny mounts used by modern systemd's
     # generator sandbox (lxc/lxc#4402). Keep AppArmor confinement via
     # LXC's per-container generated profile.
-    # allow_nesting：systemd 256+ 的服务沙箱（凭据、PrivateTmp 等）需要在容器里做挂载，
-    # 不开时 journald 以 243/CREDENTIALS 退出、tmp.mount 等失败（PVE 的无特权容器默认开 nesting）。
-    # 无特权容器里容器 root 不是宿主 root，开 nesting 不会给宿主权限。
+    # allow_nesting：Docker/Podman 等嵌套容器需要；systemd 256+ 的服务沙箱（凭据、PrivateTmp 等）
+    # 也要在容器里做挂载，不开时 journald 以 243/CREDENTIALS 退出、tmp.mount 等失败
+    # （PVE 的无特权容器默认开 nesting）。无特权容器里容器 root 不是宿主 root，开 nesting 不会给宿主权限。
     return (
         f"lxc.idmap = u 0 {owner.uid} {owner.count}\n"
         f"lxc.idmap = g 0 {owner.gid} {owner.count}\n"
         "lxc.mount.auto = proc:rw sys:ro cgroup:rw\n"
         "lxc.apparmor.profile = generated\n"
-        "lxc.apparmor.allow_nesting = 1\n"
+        f"lxc.apparmor.allow_nesting = {1 if nesting else 0}\n"
     )
+
+
+# ── 嵌套容器（Docker 兼容）开关 ──────────────────────────
+# 只对无特权容器有意义：特权容器是 apparmor unconfined，不受 allow_nesting 约束。
+NESTING_KEY = "lxc.apparmor.allow_nesting"
+NESTING_INCLUDE = "/usr/share/lxc/config/nesting.conf"
+
+
+def container_nesting_from_lines(lines):
+    """返回 {"nesting": bool, "configurable": bool}。
+
+    configurable=False 表示特权容器（没有 idmap 或 apparmor unconfined），始终视为可嵌套。"""
+    vals = _parse_config_values(lines)
+    unpriv = bool(vals.get("lxc.idmap") or vals.get("lxc.id_map"))
+    profile = (vals.get("lxc.apparmor.profile") or [""])[-1]
+    if not unpriv or profile == "unconfined":
+        return {"nesting": True, "configurable": False}
+    nest = (vals.get(NESTING_KEY) or ["0"])[-1].strip() == "1" or NESTING_INCLUDE in (vals.get("lxc.include") or [])
+    return {"nesting": nest, "configurable": True}
+
+
+def set_container_nesting(name, enabled):
+    """把无特权容器的 lxc.apparmor.allow_nesting 改为 1/0。返回 (ok, 错误说明, 新状态)。"""
+    config_path = get_container_config_path(name)
+    try:
+        with open(config_path, encoding="utf-8") as f:
+            lines = f.readlines()
+    except OSError as e:
+        return False, f"读取配置失败: {e}", None
+    state = container_nesting_from_lines(lines)
+    if not state["configurable"]:
+        return False, "特权容器不受 AppArmor 嵌套限制，无需设置", state
+    kept = []
+    for line in lines:
+        s = line.strip()
+        key, sep, val = s.partition("=")
+        if sep and key.strip() == NESTING_KEY:
+            continue
+        if sep and key.strip() == "lxc.include" and val.strip() == NESTING_INCLUDE:
+            continue
+        kept.append(line)
+    if kept and not kept[-1].endswith("\n"):
+        kept[-1] += "\n"
+    kept.append(f"{NESTING_KEY} = {1 if enabled else 0}\n")
+    tmp = config_path + ".fnlxc-tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.writelines(kept)
+        os.replace(tmp, config_path)
+    except OSError as e:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        return False, f"写入配置失败: {e}", None
+    logger.info("容器 %s 嵌套容器（Docker 兼容）: %s", name, "开启" if enabled else "关闭")
+    return True, "", container_nesting_from_lines(kept)
 
 
 def regenerate_ssh_host_keys(rootfs, owner):
@@ -5295,6 +5354,26 @@ if HAS_AIOHTTP:
             msg += f"；注意：{acl_msg}"
         return web.json_response({"success": True, "message": msg, "data": state, "restart_needed": running})
 
+    async def handle_set_nesting(request):
+        """PUT /api/lxc/{name}/nesting — {"nesting": bool}（仅无特权容器）"""
+        name = request.match_info["name"]
+        if not validate_container_name(name):
+            return web.json_response({"success": False, "error": "容器名称格式无效"}, status=400)
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"success": False, "error": "无效的请求数据"}, status=400)
+        if not isinstance(body, dict) or not isinstance(body.get("nesting"), bool):
+            return web.json_response({"success": False, "error": "nesting 必须是 true/false"}, status=400)
+        if not os.path.isfile(get_container_config_path(name)):
+            return web.json_response({"success": False, "error": "容器配置文件不存在"}, status=404)
+        ok, err, state = await async_call(set_container_nesting, name, body["nesting"])
+        if not ok:
+            return web.json_response({"success": False, "error": err, "data": state}, status=400)
+        running = await async_call(_container_running, name)
+        msg = f"Docker 兼容已{'开启' if body['nesting'] else '关闭'}" + ("，重启容器后生效" if running else "")
+        return web.json_response({"success": True, "message": msg, "data": state, "restart_needed": running})
+
     async def handle_set_mac(request):
         name = request.match_info["name"]
         if not validate_container_name(name):
@@ -6400,7 +6479,7 @@ if HAS_AIOHTTP:
                     "lxc.start.delay = 2\n"
                     "lxc.tty.max = 1\n"
                     + (
-                        unprivileged_config_lines(owner)
+                        unprivileged_config_lines(owner, nesting=body.get("nesting", True) is not False)
                         if _unpriv else
                         # 特权容器：容器内 root = 宿主 root
                         "lxc.apparmor.profile = unconfined\n"
@@ -7082,6 +7161,7 @@ if HAS_AIOHTTP:
             ("DELETE", "/api/lxc/{name}/description", handle_del_description),
             ("PUT", "/api/lxc/{name}/autostart", handle_set_autostart),
             ("PUT", "/api/lxc/{name}/devices", handle_set_devices),
+            ("PUT", "/api/lxc/{name}/nesting", handle_set_nesting),
             ("GET", "/api/system/devices", handle_system_devices),
             ("PUT", "/api/lxc/{name}/mac", handle_set_mac),
             ("PUT", "/api/lxc/{name}/order", handle_set_order),

@@ -654,6 +654,29 @@ svg .metric-tone-1 { color: var(--chart-1); }
 .meta-edit-row input:not([type="checkbox"]) { flex: 1; min-width: 150px; }
 .meta-edit-row .toggle { margin-left: auto; }
 
+/* Docker 兼容开关的提示与可展开说明 */
+#cl-nesting-box { margin-bottom: 14px; }
+.nesting-note { flex-basis: 100%; display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text-muted); margin-top: -2px; }
+.nesting-warn { color: var(--warning); }
+.info-tip-btn {
+  display: inline-grid; place-items: center; width: 16px; height: 16px; padding: 0; flex-shrink: 0;
+  border: 1px solid currentColor; border-radius: 50%; background: transparent; color: var(--text-muted);
+  font: italic 600 11px/1 Georgia, "Times New Roman", serif; cursor: pointer;
+}
+.info-tip-btn:hover, .info-tip-btn.active { color: var(--primary); border-color: var(--primary); background: color-mix(in srgb, var(--primary) 10%, transparent); }
+.info-tip-btn:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+.info-tip {
+  flex-basis: 100%; margin-top: 2px; padding: 10px 12px; border-radius: var(--radius);
+  background: var(--warning-subtle); border: 1px solid color-mix(in srgb, var(--warning) 25%, var(--line));
+  font-size: 12.5px; line-height: 1.6; color: var(--text);
+}
+.info-tip[hidden] { display: none; }
+.info-tip p { margin: 0 0 6px; }
+.info-tip p:last-child { margin-bottom: 0; }
+.info-tip ul { margin: 0 0 6px; padding-left: 18px; }
+.info-tip li { margin: 2px 0; }
+.info-tip code { font-size: 11.5px; padding: 0 4px; border-radius: 4px; background: color-mix(in srgb, var(--text) 8%, transparent); }
+
 /* 快照 / 备份列表行 */
 .section-header { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 12px; }
 .section-header h3 { font-size: 15px; font-weight: 600; }

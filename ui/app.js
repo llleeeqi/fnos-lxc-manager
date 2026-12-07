@@ -1443,8 +1443,68 @@ async function renderDetailMeta(body) {
     <div class="detail-section">
       <h4>设备直通</h4>
       <div id="meta-devices" class="meta-edit-group"><div class="help-text">正在检测宿主设备…</div></div>
+    </div>
+    <div class="detail-section">
+      <h4>容器兼容</h4>
+      <div class="meta-edit-group">${nestingRowHtml('meta-nesting', c.nesting || {}, 'saveMetaNesting()')}</div>
     </div>`;
   renderDeviceOptions('meta-devices', 'md', c.devices || {}, true);
+}
+
+// Docker 兼容（嵌套容器）开关：详情页与创建表单共用。
+// state = {nesting: bool, configurable: bool}；configurable=false 为特权容器（AppArmor unconfined，始终可嵌套）。
+function nestingRowHtml(id, state, onchange) {
+  const configurable = state.configurable !== false;
+  const checked = state.nesting !== false;
+  return `
+    <div class="meta-edit-row nesting-row">
+      <label for="${id}">Docker 兼容（嵌套容器）</label>
+      <label class="toggle"><input type="checkbox" id="${id}" ${checked ? 'checked' : ''} ${configurable ? '' : 'disabled'} ${onchange ? `onchange="${onchange}"` : ''}><span class="toggle-slider"></span></label>
+      <div class="nesting-note">
+        ${configurable
+          ? '<span class="nesting-warn">改变可能导致 Docker 运行异常</span>'
+          : '<span>特权容器不受 AppArmor 限制，始终支持 Docker</span>'}
+        <button type="button" class="info-tip-btn" aria-label="说明" aria-expanded="false" aria-controls="${id}-tip" onclick="toggleInfoTip(this)">i</button>
+      </div>
+      <div class="info-tip" id="${id}-tip" hidden>
+        <p><b>这个开关控制什么：</b>LXC 的 <code>lxc.apparmor.allow_nesting</code>。开启后，AppArmor 允许容器里再挂载 proc、sysfs、建立新的命名空间——这正是 Docker、Podman、容器内 LXC 启动它们自己的容器时要做的事。</p>
+        <p><b>关闭后会怎样：</b></p>
+        <ul>
+          <li>容器里的 Docker / Podman 无法启动容器，常见报错是 <code>permission denied</code>、<code>can't mount proc</code>、<code>failed to create shim task</code>；docker compose 同样不可用。</li>
+          <li>systemd 256 及以上的系统（如 Debian 13、Ubuntu 24.10+）的服务沙箱也依赖它：journald 可能以 <code>243/CREDENTIALS</code> 退出，部分带 PrivateTmp 等隔离选项的服务启动失败。</li>
+        </ul>
+        <p><b>为什么还提供关闭：</b>开启时容器内能做的挂载更多，攻击面略大。无特权容器里的 root 不是宿主 root，开启的风险很小；容器里不跑 Docker、系统也较旧时，可以关闭以收紧限制。</p>
+        <p>修改后需<b>重启容器</b>才会生效。</p>
+      </div>
+    </div>`;
+}
+function toggleInfoTip(btn) {
+  const tip = document.getElementById(btn.getAttribute('aria-controls'));
+  if (!tip) return;
+  tip.hidden = !tip.hidden;
+  btn.setAttribute('aria-expanded', String(!tip.hidden));
+  btn.classList.toggle('active', !tip.hidden);
+}
+async function saveMetaNesting() {
+  const input = document.getElementById('meta-nesting');
+  const v = input.checked;
+  try {
+    const r = await lxc(`/${encodeURIComponent(currentContainer)}/nesting`, 'PUT', { nesting: v });
+    toast(r.message || `Docker 兼容已${v ? '开启' : '关闭'}`, 'success');
+  } catch (e) {
+    input.checked = !v;
+    toast('更新失败: ' + e.message, 'error');
+  }
+}
+function syncCreateNesting() {
+  const unpriv = document.getElementById('cl-unprivileged');
+  const box = document.getElementById('cl-nesting-box');
+  if (!unpriv || !box) return;
+  const prev = document.getElementById('cl-nesting');
+  const state = unpriv.checked
+    ? { nesting: prev && !prev.disabled ? prev.checked : true, configurable: true }
+    : { nesting: true, configurable: false };
+  box.innerHTML = nestingRowHtml('cl-nesting', state, '');
 }
 
 // 设备直通选项（核显 / TUN / FUSE）：详情页与创建表单共用。prefix 区分两处的元素 id。
@@ -2835,6 +2895,7 @@ async function refreshLocalTemplateSelect() {
   const sel = document.getElementById('cl-template');
   if (!sel) return;
   if (!document.getElementById('cl-dev-gpu')) renderDeviceOptions('cl-devices', 'cl', {}, false);
+  if (!document.getElementById('cl-nesting')) syncCreateNesting();
   try {
     const r = await sys('/templates/cached');
     const items = r.data || [];
@@ -2882,6 +2943,7 @@ async function handleCreateFromLocal(e) {
     hostname: val('cl-hostname') || null,
     network_type: netType,
     unprivileged: !!(document.getElementById('cl-unprivileged') || {}).checked,
+    nesting: !!(document.getElementById('cl-nesting') || { checked: true }).checked,
     devices: readDeviceOptions('cl'),
     ipv4_mode: v4mode,
     ipv6_mode: v6mode,

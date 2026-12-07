@@ -309,6 +309,58 @@ class BootAutostartTests(unittest.TestCase):
         self.assertEqual(st["failed"], {"web": "bridge missing", "agent-box": "bridge missing"})
 
 
+class NestingToggleTests(unittest.TestCase):
+    UNPRIV = ("lxc.include = /usr/share/lxc/config/common.conf\n"
+              "lxc.idmap = u 0 100000 65536\nlxc.idmap = g 0 100000 65536\n"
+              "lxc.apparmor.profile = generated\nlxc.apparmor.allow_nesting = 1\n"
+              "lxc.mount.entry = /dev/dri/renderD128 dev/dri/renderD128 none bind,optional,create=file\n")
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.lxc = Path(self._tmp.name)
+        for p in (patch.object(fnlxc, "LXC_PATH", str(self.lxc)), patch.object(fnlxc.logger, "disabled", True)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def _write(self, name, text):
+        (self.lxc / name).mkdir()
+        (self.lxc / name / "config").write_text(text)
+        return self.lxc / name / "config"
+
+    def test_unprivileged_toggle_off_and_on(self):
+        cfg = self._write("box", self.UNPRIV)
+        ok, err, st = fnlxc.set_container_nesting("box", False)
+        self.assertTrue(ok, err)
+        self.assertEqual(st, {"nesting": False, "configurable": True})
+        text = cfg.read_text()
+        self.assertEqual(text.count("allow_nesting"), 1)
+        self.assertIn("lxc.apparmor.allow_nesting = 0\n", text)
+        self.assertIn("renderD128", text)                       # 其他配置原样保留
+        ok, _, st = fnlxc.set_container_nesting("box", True)
+        self.assertTrue(ok)
+        self.assertTrue(st["nesting"])
+        self.assertIn("lxc.apparmor.allow_nesting = 1\n", cfg.read_text())
+
+    def test_nesting_include_counts_as_on_and_is_removed_when_off(self):
+        cfg = self._write("box", self.UNPRIV.replace("lxc.apparmor.allow_nesting = 1\n",
+                                                     "lxc.include = /usr/share/lxc/config/nesting.conf\n"))
+        self.assertTrue(fnlxc.container_nesting_from_lines(cfg.read_text().splitlines(True))["nesting"])
+        fnlxc.set_container_nesting("box", False)
+        self.assertNotIn("nesting.conf", cfg.read_text())
+
+    def test_privileged_is_not_configurable(self):
+        self._write("priv", "lxc.apparmor.profile = unconfined\nlxc.apparmor.allow_nesting = 1\n")
+        ok, err, st = fnlxc.set_container_nesting("priv", False)
+        self.assertFalse(ok)
+        self.assertEqual(st, {"nesting": True, "configurable": False})
+
+    def test_create_lines_respect_nesting_flag(self):
+        owner = SimpleNamespace(uid=100000, gid=100000, count=65536)
+        self.assertIn("lxc.apparmor.allow_nesting = 1\n", fnlxc.unprivileged_config_lines(owner))
+        self.assertIn("lxc.apparmor.allow_nesting = 0\n", fnlxc.unprivileged_config_lines(owner, nesting=False))
+
+
 class UnregisterContainersTests(unittest.TestCase):
     @unittest.skipIf(os.name == "nt", "需要 POSIX 符号链接")
     def test_only_links_into_managed_root_are_removed(self):
