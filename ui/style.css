@@ -850,3 +850,6 @@ svg .metric-tone-1 { color: var(--chart-1); }
 @media (prefers-reduced-motion: reduce) {
   .modal-content, .theme-anim * { animation: none !important; transition: none !important; }
 }
+
+.inline-check { display: inline-flex; align-items: center; gap: 4px; margin-left: 12px; font-size: 12px; color: var(--text-secondary); cursor: pointer; }
+.inline-check input { margin: 0; }

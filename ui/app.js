@@ -1878,24 +1878,29 @@ async function setNetworkMode(name, mode) {
 async function renderDetailLimits(body) {
   const r = await lxc(`/${encodeURIComponent(currentContainer)}/info`);
   const c = r.data;
-  const cpuLimit = c.cpu_limit || c.cpu_cores || 1;
-  const memLimit = c.memory_limit ? Math.round(c.memory_limit / (1024*1024)) : 512;
+  // 显示 config 里真正配置的值；没有配置就是「不限」，不要拿默认值冒充
+  const cpuSet = c.cpu_cores || 0;
+  const memCfg = c.memory_limit_config || 0;
+  const memSetMB = memCfg ? Math.round(memCfg / 1048576) : 0;
+  const memUsedMB = c.memory_used ? Math.round(c.memory_used / 1048576) : 0;
+  const memMax = Math.max(32768, memSetMB);
   body.innerHTML = `
     <div class="detail-section">
       <h4>资源限制</h4>
-      <p class="info-text">调整 CPU 核心数和内存上限。修改后需重启容器才能生效。</p>
+      <p class="info-text">当前：CPU ${cpuSet ? cpuSet + ' 核' : '不限'}，内存上限 ${memSetMB ? fmtMB(memSetMB) : '不限'}${c.state === 'running' && memUsedMB ? `（已用 ${fmtMB(memUsedMB)}）` : ''}。运行中的容器保存后立即生效。</p>
       <div class="limits-form">
         <div class="form-group">
-          <label>CPU 核心数: <strong id="limits-cpu-val">${cpuLimit}</strong></label>
-          <input type="range" id="limits-cpu" min="1" max="16" step="1" value="${cpuLimit}"
-            oninput="document.getElementById('limits-cpu-val').textContent=this.value">
+          <label>CPU 核心数: <strong id="limits-cpu-val">${cpuSet || '不限'}</strong>
+            <label class="inline-check"><input type="checkbox" id="limits-cpu-unl" ${cpuSet ? '' : 'checked'} onchange="syncLimitInputs()"> 不限</label></label>
+          <input type="range" id="limits-cpu" min="1" max="16" step="1" value="${cpuSet || 4}" oninput="syncLimitInputs()">
           <div class="range-labels"><span>1</span><span>16</span></div>
         </div>
         <div class="form-group">
-          <label>内存上限: <strong id="limits-mem-val">${memLimit}</strong> MB</label>
-          <input type="range" id="limits-mem" min="64" max="16384" step="64" value="${memLimit}"
-            oninput="document.getElementById('limits-mem-val').textContent=this.value">
-          <div class="range-labels"><span>64 MB</span><span>16384 MB</span></div>
+          <label>内存上限: <strong id="limits-mem-val">${memSetMB ? fmtMB(memSetMB) : '不限'}</strong>
+            <label class="inline-check"><input type="checkbox" id="limits-mem-unl" ${memSetMB ? '' : 'checked'} onchange="syncLimitInputs()"> 不限</label></label>
+          <input type="range" id="limits-mem" min="256" max="${memMax}" step="256" value="${memSetMB || 4096}" oninput="syncLimitInputs()">
+          <div class="range-labels"><span>256 MB</span><span>${fmtMB(memMax)}</span></div>
+          <div class="help-text">内存上限包含容器里的文件缓存；超出时内核先回收缓存，仍不够才会结束容器里的进程。</div>
         </div>
         <div style="margin-top:20px;display:flex;gap:10px;">
           <button class="btn btn-primary" onclick="saveLimits()">保存限制</button>
@@ -1903,15 +1908,26 @@ async function renderDetailLimits(body) {
         </div>
       </div>
     </div>`;
+  syncLimitInputs();
+}
+function fmtMB(mb) { return mb >= 1024 && mb % 1024 === 0 ? `${mb / 1024} GB` : mb >= 1024 ? `${(mb / 1024).toFixed(1)} GB` : `${mb} MB`; }
+function syncLimitInputs() {
+  const g = id => document.getElementById(id);
+  if (!g('limits-cpu')) return;
+  const cpuUnl = g('limits-cpu-unl').checked, memUnl = g('limits-mem-unl').checked;
+  g('limits-cpu').disabled = cpuUnl;
+  g('limits-mem').disabled = memUnl;
+  g('limits-cpu-val').textContent = cpuUnl ? '不限' : g('limits-cpu').value;
+  g('limits-mem-val').textContent = memUnl ? '不限' : fmtMB(parseInt(g('limits-mem').value));
 }
 
 async function saveLimits() {
-  const cpu = parseInt(document.getElementById('limits-cpu').value);
-  const memMB = parseInt(document.getElementById('limits-mem').value);
-  const memBytes = memMB * 1024 * 1024;
+  const g = id => document.getElementById(id);
+  const cpu = g('limits-cpu-unl').checked ? 0 : parseInt(g('limits-cpu').value);
+  const memMB = g('limits-mem-unl').checked ? 0 : parseInt(g('limits-mem').value);
   try {
-    await lxc(`/${encodeURIComponent(currentContainer)}/limits`, 'PUT', { cpu_limit: cpu, memory_limit: memBytes });
-    toast('资源限制已更新，请重启容器生效', 'success');
+    const r = await lxc(`/${encodeURIComponent(currentContainer)}/limits`, 'PUT', { cpu_limit: cpu, memory_limit: memMB * 1024 * 1024 });
+    toast(r.message || '资源限制已更新', r.data && r.data.live_error ? 'warning' : 'success');
     showDetailTab('info');
   } catch(e) {
     toast('保存失败: ' + e.message, 'error');

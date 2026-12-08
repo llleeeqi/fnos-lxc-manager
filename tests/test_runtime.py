@@ -361,6 +361,94 @@ class NestingToggleTests(unittest.TestCase):
         self.assertIn("lxc.apparmor.allow_nesting = 0\n", fnlxc.unprivileged_config_lines(owner, nesting=False))
 
 
+class LimitsAndStopTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.lxc = Path(self._tmp.name)
+        (self.lxc / "box").mkdir()
+        self.cfg = self.lxc / "box" / "config"
+        self.cfg.write_text("lxc.uts.name = box\nlxc.cgroup.memory.limit_in_bytes = 536870912\n"
+                            "lxc.cgroup.cpuset.cpus = 0,1\n")
+        self.calls = []
+        self.running = False
+
+        def fake_lxc(key, args, timeout=30):
+            self.calls.append((key, list(args)))
+            return {"code": 0, "stdout": "", "stderr": ""}
+        for p in (patch.object(fnlxc, "LXC_PATH", str(self.lxc)),
+                  patch.object(fnlxc, "run_lxc", side_effect=fake_lxc),
+                  patch.object(fnlxc, "_container_running", side_effect=lambda n: self.running),
+                  patch.object(fnlxc.os, "cpu_count", return_value=8),
+                  patch.object(fnlxc.logger, "disabled", True)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_new_fields_write_cgroup2_keys_only(self):
+        ok, err, res = fnlxc.set_container_limits("box", {"cpu_limit": 4, "memory_limit": 4 << 30})
+        self.assertTrue(ok, err)
+        text = self.cfg.read_text()
+        self.assertIn("lxc.cgroup2.memory.max = 4096M\n", text)
+        self.assertIn("lxc.cgroup2.cpu.max = 400000 100000\n", text)
+        self.assertNotIn("lxc.cgroup.memory", text)
+        self.assertNotIn("cpuset", text)
+        self.assertEqual(fnlxc.read_config_memory_limit("box"), 4 << 30)
+        self.assertEqual(res["message"], "资源限制已保存，下次启动生效")
+        self.assertEqual(self.calls, [])
+
+    def test_zero_means_unlimited_and_running_applies_live(self):
+        fnlxc.set_container_limits("box", {"cpu_limit": 2, "memory_limit": 1 << 30})
+        self.running = True
+        ok, _, res = fnlxc.set_container_limits("box", {"cpu_limit": 0, "memory_limit": 0})
+        self.assertTrue(ok)
+        self.assertNotIn("lxc.cgroup2", self.cfg.read_text())
+        self.assertIn(("cgroup", ["-n", "box", "memory.max", "max"]), self.calls)
+        self.assertIn(("cgroup", ["-n", "box", "cpu.max", "max 100000"]), self.calls)
+        self.assertTrue(res["live"])
+
+    def test_legacy_fields_and_validation(self):
+        ok, _, _ = fnlxc.set_container_limits("box", {"cpu": "2", "memory": "512"})
+        self.assertTrue(ok)
+        self.assertIn("lxc.cgroup2.memory.max = 512M\n", self.cfg.read_text())
+        for bad in ({"cpu_limit": 99}, {"memory_limit": 1024}, {"cpu": "rm -rf"}):
+            ok, err, res = fnlxc.set_container_limits("box", bad)
+            self.assertFalse(ok)
+            self.assertIsNone(res)
+
+    def test_parse_size(self):
+        self.assertEqual(fnlxc.parse_size_bytes("4G"), 4 << 30)
+        self.assertEqual(fnlxc.parse_size_bytes("512M"), 512 << 20)
+        self.assertEqual(fnlxc.parse_size_bytes("max"), 0)
+
+    def test_stuck_container_falls_back_to_cgroup_kill(self):
+        state = {"running": True}
+        killed = []
+
+        def fake_kill(name, wait=15):
+            killed.append(name)
+            state["running"] = False
+            return True, []
+        with patch.object(fnlxc, "_container_running", side_effect=lambda n: state["running"]), \
+                patch.object(fnlxc, "container_init_gone", return_value=True), \
+                patch.object(fnlxc, "container_cgroup_pids", return_value=[]), \
+                patch.object(fnlxc, "cgroup_kill_container", side_effect=fake_kill):
+            ok, msg = fnlxc.stop_container("box", 180)
+        self.assertTrue(ok)
+        self.assertEqual(killed, ["box"])
+        self.assertNotIn(("stop", ["-n", "box", "-t", "180"]), self.calls)   # init 已退出：不再等正常关机
+
+    def test_unkillable_processes_are_reported(self):
+        left = [{"pid": 4242, "comm": "uv", "state": "D", "wchan": "folio_wait_bit_common"}]
+        with patch.object(fnlxc, "_container_running", return_value=True), \
+                patch.object(fnlxc, "container_init_gone", return_value=False), \
+                patch.object(fnlxc, "container_cgroup_pids", return_value=[4242]), \
+                patch.object(fnlxc, "describe_pids", return_value=left), \
+                patch.object(fnlxc, "cgroup_kill_container", return_value=(False, left)):
+            ok, msg = fnlxc.stop_container("box", 5)
+        self.assertFalse(ok)
+        self.assertIn("4242:uv[D folio_wait_bit_common]", msg)
+
+
 class UnregisterContainersTests(unittest.TestCase):
     @unittest.skipIf(os.name == "nt", "需要 POSIX 符号链接")
     def test_only_links_into_managed_root_are_removed(self):

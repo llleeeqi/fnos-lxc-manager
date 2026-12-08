@@ -1121,6 +1121,7 @@ LXC_CMDS = {
     "snapshot": "/usr/bin/lxc-snapshot", "config": "/usr/bin/lxc-config",
     "copy": "/usr/bin/lxc-copy", "create": "/usr/bin/lxc-create",
     "attach": "/usr/bin/lxc-attach", "execute": "/usr/bin/lxc-execute",
+    "cgroup": "/usr/bin/lxc-cgroup",
     "download": "/usr/share/lxc/templates/lxc-download",
 }
 
@@ -1550,7 +1551,7 @@ def read_container_cpu_cores(name):
                         except ValueError:
                             pass
                 # cgroup v1 or cpuset: lxc.cgroup.cpuset.cpus = 0,1
-                if stripped.startswith("lxc.cgroup.cpuset.cpus") and "=" in stripped:
+                if stripped.startswith(("lxc.cgroup.cpuset.cpus", "lxc.cgroup2.cpuset.cpus")) and "=" in stripped:
                     val = stripped.split("=", 1)[1].strip()
                     cores = set()
                     for part in val.split(","):
@@ -1573,6 +1574,137 @@ def read_container_cpu_cores(name):
     except (FileNotFoundError, OSError):
         pass
     return 0
+
+
+_SIZE_RE = re.compile(r"(\d+)\s*([KMGT]?)i?B?", re.I)
+
+
+def parse_size_bytes(text):
+    """cgroup 风格的大小（4G / 512M / 1073741824 / max）→ 字节；max 或无法解析返回 0。"""
+    m = _SIZE_RE.fullmatch(str(text or "").strip())
+    if not m:
+        return 0
+    return int(m.group(1)) * {"": 1, "K": 1 << 10, "M": 1 << 20, "G": 1 << 30, "T": 1 << 40}[m.group(2).upper()]
+
+
+def read_config_memory_limit(name):
+    """config 里配置的内存上限（字节，0 = 不限）。停止的容器也能读到。"""
+    try:
+        with open(get_container_config_path(name)) as f:
+            vals = _parse_config_values(f.readlines())
+    except OSError:
+        return 0
+    for key in ("lxc.cgroup2.memory.max", "lxc.cgroup.memory.limit_in_bytes"):
+        if vals.get(key):
+            return parse_size_bytes(vals[key][-1])
+    return 0
+
+
+LIMIT_KEYS = ("lxc.cgroup2.memory.max", "lxc.cgroup.memory.limit_in_bytes",
+              "lxc.cgroup2.cpu.max", "lxc.cgroup.cpuset.cpus", "lxc.cgroup2.cpuset.cpus")
+MIN_MEMORY_BYTES = 64 << 20
+CPUSET_RE = re.compile(r"\d+(-\d+)?(,\d+(-\d+)?)*")
+
+
+def _limits_from_body(body, current_cores, current_mem):
+    """解析请求，返回 (cores, cpuset, mem_bytes, 错误)；cores/mem 为 0 表示不限。"""
+    cores, cpuset, mem = current_cores, "", current_mem
+    if "cpu_limit" in body:
+        try:
+            cores = int(body["cpu_limit"] or 0)
+        except (TypeError, ValueError):
+            return None, None, None, "cpu_limit 必须是整数（核心数，0 = 不限）"
+    elif "cpu" in body:                       # 旧字段：核心数或 cpuset
+        cpu = str(body.get("cpu") or "").strip()
+        if cpu.isdigit() or not cpu:
+            cores = int(cpu or 0)
+        elif CPUSET_RE.fullmatch(cpu):
+            cores, cpuset = 0, cpu
+        else:
+            return None, None, None, "CPU 格式无效（需为核心数或 0-3 / 0,2 这样的 CPU 列表）"
+    if "memory_limit" in body:
+        try:
+            mem = int(body["memory_limit"] or 0)
+        except (TypeError, ValueError):
+            return None, None, None, "memory_limit 必须是整数（字节，0 = 不限）"
+    elif "memory" in body:                    # 旧字段：MB
+        try:
+            mem = int(body.get("memory") or 0) << 20
+        except (TypeError, ValueError):
+            return None, None, None, "memory 必须是数字（MB）"
+    host_cores = os.cpu_count() or 1
+    if cores < 0 or cores > host_cores:
+        return None, None, None, f"CPU 核心数需在 0～{host_cores} 之间（0 = 不限）"
+    if mem < 0 or (mem and mem < MIN_MEMORY_BYTES):
+        return None, None, None, "内存上限至少 64 MB（0 = 不限）"
+    return cores, cpuset, mem, None
+
+
+def set_container_limits(name, body):
+    """写 config 里的 CPU / 内存限制（只用 cgroup v2 键），运行中的容器同时用 lxc-cgroup 在线生效。
+
+    返回 (ok, 错误, 结果)；结果为 None 表示请求本身无效。"""
+    config_path = get_container_config_path(name)
+    try:
+        with open(config_path, encoding="utf-8") as f:
+            lines = f.readlines()
+    except FileNotFoundError:
+        return False, "配置文件未找到", None
+    except OSError as e:
+        return False, f"读取配置失败: {e}", {}
+    cores, cpuset, mem, err = _limits_from_body(body, read_container_cpu_cores(name), read_config_memory_limit(name))
+    if err:
+        return False, err, None
+    kept = []
+    for line in lines:
+        key, sep, _ = line.strip().partition("=")
+        if sep and key.strip() in LIMIT_KEYS:
+            continue
+        kept.append(line)
+    if kept and not kept[-1].endswith("\n"):
+        kept[-1] += "\n"
+    mem_val = (f"{mem >> 20}M" if mem % (1 << 20) == 0 else str(mem)) if mem else ""
+    cpu_val = f"{cores * 100000} 100000" if cores else ""
+    if mem_val:
+        kept.append(f"lxc.cgroup2.memory.max = {mem_val}\n")
+    if cpu_val:
+        kept.append(f"lxc.cgroup2.cpu.max = {cpu_val}\n")
+    if cpuset:
+        kept.append(f"lxc.cgroup2.cpuset.cpus = {cpuset}\n")
+    tmp = config_path + ".fnlxc-tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.writelines(kept)
+        os.replace(tmp, config_path)
+    except OSError as e:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        return False, f"写入配置失败: {e}", {}
+    logger.info("容器 %s 资源限制: CPU=%s 内存=%s", name, cores or cpuset or "不限", mem_val or "不限")
+
+    result = {"cpu_limit": cores, "cpuset": cpuset, "memory_limit": mem, "live": False, "live_error": ""}
+    if _container_running(name):
+        errs = []
+        for key, val in (("memory.max", str(mem) if mem else "max"),
+                         ("cpu.max", cpu_val or "max 100000")):
+            r = run_lxc("cgroup", ["-n", name, key, val], timeout=30)
+            if r.get("code") != 0:
+                errs.append(f"{key}: {(r.get('stderr') or r.get('stdout') or '失败').strip()[-200:]}")
+        if cpuset:
+            errs.append("CPU 列表需重启容器后生效")
+        result["live"] = not errs
+        result["live_error"] = "；".join(errs)
+        if errs:
+            logger.warning("容器 %s 资源限制在线生效失败: %s", name, result["live_error"])
+    if not _container_running(name):
+        result["message"] = "资源限制已保存，下次启动生效"
+    elif result["live"]:
+        result["message"] = "资源限制已保存并立即生效"
+    else:
+        result["message"] = f"资源限制已保存，重启容器后生效（在线生效失败：{result['live_error']}）"
+    return True, "", result
 
 _DISK_CACHE_TTL = 300
 _DISK_RETRY_TTL = 60
@@ -1961,6 +2093,7 @@ def get_container_info(name, allow_ip_attach=True):
     # Cgroup v2 直读 CPU/内存
     info["cpu_usage"] = read_cgroup_cpu_percent(name)
     info["cpu_cores"] = read_container_cpu_cores(name)
+    info["memory_limit_config"] = read_config_memory_limit(name)
     mem_used, mem_limit = read_cgroup_memory(name)
     if mem_used > 0:
         info["memory_used"] = mem_used
@@ -3838,6 +3971,120 @@ def _container_running(name):
     return r.get("code") == 0 and "running" in (r.get("stdout") or "").lower()
 
 
+# ── 停止容器（正常关机 → 强制结束 → cgroup.kill 兜底）──────────────
+# 容器里执行 reboot / 关机时，若有进程卡在内核里（D 状态：GPU 驱动、FUSE、网络存储等），
+# 容器 init 已退出、但 PID 命名空间还活着：lxc-attach 报 “Cannot allocate memory”，
+# lxc-stop 一直等不到结束。cgroup v2 的 cgroup.kill 会向整棵 cgroup 里的所有进程发 SIGKILL。
+CGROUP_ROOT = "/sys/fs/cgroup"
+
+
+def container_cgroup_dir(name):
+    return os.path.join(CGROUP_ROOT, f"lxc.payload.{name}")
+
+
+def container_cgroup_pids(name):
+    """容器 payload cgroup（含子 cgroup）里的全部 PID。"""
+    pids = []
+    root = container_cgroup_dir(name)
+    for dirpath, _dirs, files in os.walk(root):
+        if "cgroup.procs" not in files:
+            continue
+        try:
+            with open(os.path.join(dirpath, "cgroup.procs")) as f:
+                pids += [int(x) for x in f.read().split() if x.isdigit()]
+        except OSError:
+            continue
+    return sorted(set(pids))
+
+
+def describe_pids(pids, limit=40):
+    """[{pid, state, comm, wchan}]：用于日志和界面上说明哪些进程卡住了。"""
+    out = []
+    for pid in pids[:limit]:
+        st = _read_sys(f"/proc/{pid}/stat")
+        m = re.match(r"\d+ \((.*)\) (\S)", st)
+        out.append({"pid": pid, "comm": m.group(1) if m else "?", "state": m.group(2) if m else "?",
+                    "wchan": _read_sys(f"/proc/{pid}/wchan") or ""})
+    return out
+
+
+def _format_procs(procs):
+    return ", ".join(f"{p['pid']}:{p['comm']}[{p['state']}{(' ' + p['wchan']) if p['wchan'] and p['wchan'] != '0' else ''}]"
+                     for p in procs) or "（无进程）"
+
+
+def container_init_gone(name):
+    """容器仍报告 RUNNING，但它的 init（lxc-info 给出的 PID）已经不在或成了僵尸。"""
+    r = run_lxc("info", ["-n", name, "-p", "-H"], timeout=10)
+    pid = (r.get("stdout") or "").strip()
+    if r.get("code") != 0 or not pid.isdigit():
+        return False
+    st = _read_sys(f"/proc/{pid}/stat")
+    if not st:
+        return True
+    m = re.match(r"\d+ \(.*\) (\S)", st)
+    return bool(m and m.group(1) in ("Z", "X"))
+
+
+def cgroup_kill_container(name, wait=15):
+    """向容器整棵 cgroup 发 SIGKILL，等待进程退出。返回 (全部退出, 剩余进程描述)。"""
+    kill_file = os.path.join(container_cgroup_dir(name), "cgroup.kill")
+    if not os.path.exists(kill_file):
+        pids = container_cgroup_pids(name)
+        for pid in pids:                      # 老内核没有 cgroup.kill：逐个 SIGKILL
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+    else:
+        try:
+            with open(kill_file, "w") as f:
+                f.write("1")
+        except OSError as e:
+            logger.warning("容器 %s 写 cgroup.kill 失败: %s", name, e)
+    deadline = time.time() + wait
+    while time.time() < deadline:
+        if not container_cgroup_pids(name):
+            return True, []
+        time.sleep(0.5)
+    left = describe_pids(container_cgroup_pids(name))
+    return not left, left
+
+
+def stop_container(name, timeout=180, force=False):
+    """停止容器。返回 (ok, 说明)。
+
+    1. 正常关机：lxc-stop -t <timeout>（容器里 init 收到关机信号，超时后 lxc 自己强杀）
+    2. 仍在运行：cgroup.kill 杀掉容器里所有进程，再 lxc-stop -k 让 lxc 收尾
+    force=True 直接从第 2 步开始；容器 init 已经退出（容器里执行过 reboot/关机但没结束干净）时也直接强制。"""
+    if not force and container_init_gone(name):
+        logger.warning("容器 %s 的 init 已退出但容器未结束，直接强制停止；当前进程: %s", name,
+                       _format_procs(describe_pids(container_cgroup_pids(name))))
+        force = True
+    if not force:
+        r = run_lxc("stop", ["-n", name, "-t", str(timeout)], timeout=timeout + 20)
+        if not _container_running(name):
+            return True, "已停止"
+        logger.warning("容器 %s 正常停止失败（%s），改为强制结束；当前进程: %s", name,
+                       (r.get("stderr") or "").strip()[-300:] or r.get("code"),
+                       _format_procs(describe_pids(container_cgroup_pids(name))))
+    else:
+        r = run_lxc("stop", ["-k", "-n", name], timeout=15)
+        if r.get("code") == 0 and not _container_running(name):
+            return True, "已强制停止"
+    all_gone, left = cgroup_kill_container(name)
+    r = run_lxc("stop", ["-k", "-n", name], timeout=20)
+    if not _container_running(name):
+        logger.info("容器 %s 已通过 cgroup.kill 强制停止", name)
+        return True, "已强制停止（容器里有进程不响应关机，已全部结束）"
+    if left:
+        detail = _format_procs(left)
+        logger.error("容器 %s 强制停止失败，仍有进程无法结束: %s", name, detail)
+        return False, (f"有进程卡在内核里无法结束（状态 D 表示在等待驱动或存储），通常只能重启宿主解决：{detail}")
+    logger.error("容器 %s 进程已全部结束，但 lxc 仍报告运行中: %s", name, (r.get("stderr") or "").strip()[-300:])
+    return False, "容器进程已全部结束，但 LXC 仍报告运行中：" + ((r.get("stderr") or "").strip()[-300:] or "请稍后刷新")
+
+
 def _delete_path_with_subvols(path):
     """删除目录：其中的 btrfs 子卷（rootfs / 快照 / receive 临时子卷）先 subvolume delete，再 rmtree。
     只做文件系统操作，绝不调用 lxc-destroy。返回目录是否已不存在。"""
@@ -5006,10 +5253,15 @@ if HAS_AIOHTTP:
         if action == "start":
             await async_call(apply_container_gpu_acl, name)
             r = await async_run_lxc("start", ["-d", "-n", name], timeout=30)
-        elif action == "stop":
-            r = await async_run_lxc("stop", ["-n", name], timeout=stop_to)
+        elif action in ("stop", "kill"):
+            ok, msg = await async_call(stop_container, name, stop_to, action == "kill")
+            if not ok:
+                return web.json_response({"success": False, "error": msg}, status=500)
+            return web.json_response({"success": True, "message": f"容器 {name} {msg}"})
         elif action == "restart":
-            await async_run_lxc("stop", ["-n", name], timeout=stop_to)
+            ok, msg = await async_call(stop_container, name, stop_to)
+            if not ok:
+                return web.json_response({"success": False, "error": "重启失败：" + msg}, status=500)
             await asyncio.sleep(1)
             await async_call(apply_container_gpu_acl, name)
             r = await async_run_lxc("start", ["-d", "-n", name], timeout=30)
@@ -5017,8 +5269,6 @@ if HAS_AIOHTTP:
             r = await async_run_lxc("freeze", ["-n", name], timeout=10)
         elif action == "unfreeze":
             r = await async_run_lxc("unfreeze", ["-n", name], timeout=10)
-        elif action == "kill":
-            r = await async_run_lxc("stop", ["-k", "-n", name], timeout=10)
         else:
             r = await async_run_lxc("start", ["-n", name], timeout=30)
         if r["code"] != 0:
@@ -5354,6 +5604,16 @@ if HAS_AIOHTTP:
             msg += f"；注意：{acl_msg}"
         return web.json_response({"success": True, "message": msg, "data": state, "restart_needed": running})
 
+    async def handle_container_processes(request):
+        """GET /api/lxc/{name}/processes — 容器 cgroup 里的进程（PID、状态、等待点），排查停不下来用"""
+        name = request.match_info["name"]
+        if not validate_container_name(name):
+            return web.json_response({"success": False, "error": "容器名称格式无效"}, status=400)
+        def collect():
+            pids = container_cgroup_pids(name)
+            return {"count": len(pids), "init_gone": container_init_gone(name), "processes": describe_pids(pids, limit=200)}
+        return web.json_response({"success": True, "data": await async_call(collect)})
+
     async def handle_set_nesting(request):
         """PUT /api/lxc/{name}/nesting — {"nesting": bool}（仅无特权容器）"""
         name = request.match_info["name"]
@@ -5429,7 +5689,10 @@ if HAS_AIOHTTP:
         return web.json_response({"success": True, "message": "排序已更新"})
 
     async def handle_set_limits(request):
-        """PUT /api/lxc/{name}/limits — 设置容器 CPU/内存限制"""
+        """PUT /api/lxc/{name}/limits — 设置容器 CPU/内存限制。
+
+        body：{"cpu_limit": 核心数(0=不限), "memory_limit": 字节(0=不限)}；
+        兼容旧字段 {"cpu": "2" 或 "0-3", "memory": MB}。写入 config，运行中的容器同时在线生效。"""
         name = request.match_info["name"]
         if not validate_container_name(name):
             return web.json_response({"success": False, "error": "容器名称格式无效"}, status=400)
@@ -5437,86 +5700,12 @@ if HAS_AIOHTTP:
             body = await request.json()
         except Exception:
             return web.json_response({"success": False, "error": "无效的请求数据"}, status=400)
-        cpu = body.get("cpu", "")
-        if cpu and not re.match(r'^[0-9,-]+$', cpu):
-            return web.json_response({"success": False, "error": "CPU 格式无效（需为数字、逗号、减号，如 0-3 或 0,2）"}, status=400)
-        memory_mb = body.get("memory", "")
-        config_path = get_container_config_path(name)
-        try:
-            with open(config_path) as f:
-                lines = f.readlines()
-        except FileNotFoundError:
-            return web.json_response({"success": False, "error": "配置文件未找到"}, status=404)
-        except Exception as e:
-            return web.json_response({"success": False, "error": f"读取配置失败: {e}"}, status=500)
-
-        # Collect keys to set/update/remove
-        limit_keys = {
-            "lxc.cgroup2.memory.max": None,
-            "lxc.cgroup.memory.limit_in_bytes": None,
-            "lxc.cgroup2.cpu.max": None,
-            "lxc.cgroup.cpuset.cpus": None,
-        }
-        if memory_mb:
-            try:
-                mem_int = int(memory_mb)
-                # Prefer cgroup v2 key, fallback to v1
-                limit_keys["lxc.cgroup2.memory.max"] = f"{mem_int}M"
-                limit_keys["lxc.cgroup.memory.limit_in_bytes"] = f"{mem_int * 1024 * 1024}"
-            except ValueError:
-                return web.json_response({"success": False, "error": "memory 必须是数字（MB）"}, status=400)
-        else:
-            # Remove memory limits (set empty)
-            limit_keys["lxc.cgroup2.memory.max"] = ""
-            limit_keys["lxc.cgroup.memory.limit_in_bytes"] = ""
-
-        if cpu:
-            cpu_str = str(cpu).strip()
-            if cpu_str.isdigit():
-                # Core count → cgroup cpu.max quota
-                limit_keys["lxc.cgroup2.cpu.max"] = f"{int(cpu_str) * 100000} 100000"
-                # Also set cpuset for cgroup v1 pinning
-                cpus_list = ",".join(str(i) for i in range(int(cpu_str)))
-                limit_keys["lxc.cgroup.cpuset.cpus"] = cpus_list
-            else:
-                # Assume it's a cpuset like "0,1,2,3"
-                limit_keys["lxc.cgroup.cpuset.cpus"] = cpu_str
-                limit_keys["lxc.cgroup2.cpu.max"] = ""
-        else:
-            # Remove CPU limits
-            limit_keys["lxc.cgroup2.cpu.max"] = ""
-            limit_keys["lxc.cgroup.cpuset.cpus"] = ""
-
-        # Apply changes to config
-        new_lines = []
-        touched = set()
-        for line in lines:
-            stripped = line.strip()
-            matched = False
-            for key in limit_keys:
-                if stripped.startswith(key):
-                    val = limit_keys[key]
-                    if val:
-                        new_lines.append(f"{key} = {val}\n")
-                    # else: remove the line by not adding it
-                    touched.add(key)
-                    matched = True
-                    break
-            if not matched:
-                new_lines.append(line)
-
-        # Add keys not already in file
-        for key, val in limit_keys.items():
-            if key not in touched and val:
-                new_lines.append(f"{key} = {val}\n")
-
-        try:
-            with open(config_path, "w") as f:
-                f.writelines(new_lines)
-        except Exception as e:
-            return web.json_response({"success": False, "error": f"写入配置失败: {e}"}, status=500)
-
-        return web.json_response({"success": True, "message": "资源限制已更新（重启容器后生效）"})
+        if not isinstance(body, dict):
+            return web.json_response({"success": False, "error": "无效的请求数据"}, status=400)
+        ok, err, result = await async_call(set_container_limits, name, body)
+        if not ok:
+            return web.json_response({"success": False, "error": err}, status=400 if result is None else 500)
+        return web.json_response({"success": True, "message": result["message"], "data": result})
 
     # ── Snapshots ──
     async def handle_snapshots(request):
@@ -7162,6 +7351,7 @@ if HAS_AIOHTTP:
             ("PUT", "/api/lxc/{name}/autostart", handle_set_autostart),
             ("PUT", "/api/lxc/{name}/devices", handle_set_devices),
             ("PUT", "/api/lxc/{name}/nesting", handle_set_nesting),
+            ("GET", "/api/lxc/{name}/processes", handle_container_processes),
             ("GET", "/api/system/devices", handle_system_devices),
             ("PUT", "/api/lxc/{name}/mac", handle_set_mac),
             ("PUT", "/api/lxc/{name}/order", handle_set_order),
